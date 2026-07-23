@@ -2,7 +2,7 @@
 // =============================================================================
 // Author: Vladyslav Zaiets | https://sarmkadan.com
 // CTO & Software Architect
-// =============================================================================
+// =====================================================================
 
 using System;
 using System.Diagnostics;
@@ -12,6 +12,7 @@ using Microsoft.Extensions.Logging;
 using JobScheduler.Core.Constants;
 using JobScheduler.Core.Data.Repositories;
 using JobScheduler.Core.Domain.Entities;
+using JobScheduler.Core.Events;
 using JobScheduler.Core.Exceptions;
 
 namespace JobScheduler.Core.Services;
@@ -37,6 +38,7 @@ public class JobExecutorService
     private readonly IJobRepository _jobRepository;
     private readonly IExecutionRepository _executionRepository;
     private readonly ConcurrencyManager _concurrencyManager;
+    private readonly IEventPublisher? _eventPublisher;
     private readonly ILogger<JobExecutorService>? _logger;
 
     /// <summary>
@@ -47,7 +49,7 @@ public class JobExecutorService
         IJobRepository jobRepository,
         IExecutionRepository executionRepository,
         ConcurrencyManager concurrencyManager)
-        : this(jobRepository, executionRepository, concurrencyManager, null)
+        : this(jobRepository, executionRepository, concurrencyManager, null, null)
     {
     }
 
@@ -60,10 +62,25 @@ public class JobExecutorService
         IExecutionRepository executionRepository,
         ConcurrencyManager concurrencyManager,
         ILogger<JobExecutorService>? logger)
+        : this(jobRepository, executionRepository, concurrencyManager, logger, null)
+    {
+    }
+
+    /// <summary>
+    /// Creates an executor service.
+    /// </summary>
+    /// <exception cref="ArgumentNullException">A dependency is null.</exception>
+    public JobExecutorService(
+        IJobRepository jobRepository,
+        IExecutionRepository executionRepository,
+        ConcurrencyManager concurrencyManager,
+        ILogger<JobExecutorService>? logger,
+        IEventPublisher? eventPublisher)
     {
         _jobRepository = jobRepository ?? throw new ArgumentNullException(nameof(jobRepository));
         _executionRepository = executionRepository ?? throw new ArgumentNullException(nameof(executionRepository));
         _concurrencyManager = concurrencyManager ?? throw new ArgumentNullException(nameof(concurrencyManager));
+        _eventPublisher = eventPublisher;
         _logger = logger;
     }
 
@@ -80,7 +97,7 @@ public class JobExecutorService
         // that never starts would corrupt the history and the success-rate metrics.
         await _concurrencyManager.EnsureCanExecuteAsync(job);
 
-        return await RunAsync(job, handler: null, Environment.MachineName, cancellationToken);
+        return await RunWithRetryAsync(job, handler: null, Environment.MachineName, cancellationToken);
     }
 
     /// <summary>
@@ -96,92 +113,211 @@ public class JobExecutorService
 
         await _concurrencyManager.EnsureCanExecuteAsync(job);
 
-        return await RunAsync(job, handler, executorName, cancellationToken);
+        return await RunWithRetryAsync(job, handler, executorName, cancellationToken);
     }
 
     /// <summary>
-    /// Shared execution pipeline: records the attempt, runs the handler under a timeout,
-    /// classifies the outcome and always releases the concurrency slot.
+    /// Shared execution pipeline with retry logic: records the attempt, runs the handler under a timeout,
+    /// classifies the outcome, publishes events, and always releases the concurrency slot.
     /// </summary>
-    private async Task<JobExecution> RunAsync(Job job, IJobHandler? handler, string executorName, CancellationToken cancellationToken)
+    private async Task<JobExecution> RunWithRetryAsync(Job job, IJobHandler? handler, string executorName, CancellationToken cancellationToken)
     {
-        var execution = new JobExecution
+        var retryPolicy = job.GetEffectiveRetryPolicy();
+        JobExecution? finalExecution = null;
+        int attemptNumber = 0;
+        bool willRetry = false;
+
+        // Track if we should publish events
+        var shouldPublishEvents = _eventPublisher != null;
+
+        do
         {
-            Id = Guid.NewGuid(),
-            JobId = job.Id,
-            Status = ExecutionStatus.Running,
-            ExecutorName = executorName,
-            AttemptNumber = 1
-        };
+            attemptNumber++;
+            willRetry = false;
 
-        _concurrencyManager.IncrementConcurrencyCount(job.Id);
+            var execution = new JobExecution
+            {
+                Id = Guid.NewGuid(),
+                JobId = job.Id,
+                Status = ExecutionStatus.Running,
+                ExecutorName = executorName,
+                AttemptNumber = attemptNumber
+            };
 
-        try
-        {
-            await _executionRepository.AddAsync(execution);
-            await _executionRepository.SaveChangesAsync();
-
-            _logger?.LogInformation("Starting execution {ExecutionId} for job {JobId} ({JobName})",
-                execution.Id, job.Id, job.Name);
-
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            cts.CancelAfter(TimeSpan.FromSeconds(job.ExecutionTimeoutSeconds));
-
-            var stopwatch = Stopwatch.StartNew();
+            _concurrencyManager.IncrementConcurrencyCount(job.Id);
 
             try
             {
-                var result = handler is null
-                    ? await ExecuteJobHandlerAsync(job, execution, cts.Token)
-                    : await handler.ExecuteAsync(job, cts.Token);
+                await _executionRepository.AddAsync(execution);
+                await _executionRepository.SaveChangesAsync();
 
-                stopwatch.Stop();
-                execution.SetOutput(result);
-                execution.MarkAsCompleted(ExecutionStatus.Success);
+                _logger?.LogInformation("Starting execution {ExecutionId} for job {JobId} ({JobName}) - Attempt {Attempt}",
+                    execution.Id, job.Id, job.Name, attemptNumber);
 
-                _logger?.LogInformation("Job {JobId} execution {ExecutionId} completed successfully in {Duration}ms",
-                    job.Id, execution.Id, stopwatch.ElapsedMilliseconds);
+                if (shouldPublishEvents)
+                {
+                    await _eventPublisher!.PublishAsync(new JobExecutionStartedEvent
+                    {
+                        JobId = job.Id,
+                        ExecutionId = execution.Id,
+                        JobName = job.Name
+                    });
+                }
+
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                cts.CancelAfter(TimeSpan.FromSeconds(job.ExecutionTimeoutSeconds));
+
+                var stopwatch = Stopwatch.StartNew();
+
+                try
+                {
+                    var result = handler is null
+                        ? await ExecuteJobHandlerAsync(job, execution, cts.Token)
+                        : await handler.ExecuteAsync(job, cts.Token);
+
+                    stopwatch.Stop();
+                    execution.SetOutput(result);
+                    execution.MarkAsCompleted(ExecutionStatus.Success);
+
+                    _logger?.LogInformation("Job {JobId} execution {ExecutionId} completed successfully in {Duration}ms",
+                        job.Id, execution.Id, stopwatch.ElapsedMilliseconds);
+
+                    if (shouldPublishEvents)
+                    {
+                        await _eventPublisher!.PublishAsync(new JobExecutionCompletedEvent
+                        {
+                            JobId = job.Id,
+                            ExecutionId = execution.Id,
+                            JobName = job.Name,
+                            Success = true,
+                            ExecutionTimeMs = stopwatch.ElapsedMilliseconds,
+                            ErrorMessage = null
+                        });
+                    }
+
+                    finalExecution = execution;
+                    break; // Success - exit retry loop
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    stopwatch.Stop();
+                    execution.MarkAsCompleted(ExecutionStatus.Cancelled);
+                    execution.ErrorMessage = "Execution cancelled by caller";
+
+                    _logger?.LogWarning("Job {JobId} execution {ExecutionId} was cancelled after {Duration}ms",
+                        job.Id, execution.Id, stopwatch.ElapsedMilliseconds);
+
+                    if (shouldPublishEvents)
+                    {
+                        await _eventPublisher!.PublishAsync(new JobExecutionFailedEvent
+                        {
+                            JobId = job.Id,
+                            ExecutionId = execution.Id,
+                            JobName = job.Name,
+                            ErrorMessage = execution.ErrorMessage ?? "Execution cancelled",
+                            RetryAttempt = attemptNumber,
+                            WillRetry = false
+                        });
+                    }
+
+                    finalExecution = execution;
+                    break;
+                }
+                catch (OperationCanceledException)
+                {
+                    stopwatch.Stop();
+                    execution.MarkAsCompleted(ExecutionStatus.TimedOut);
+                    execution.ErrorMessage = $"Execution timed out after {job.ExecutionTimeoutSeconds} seconds";
+
+                    _logger?.LogWarning("Job {JobId} execution {ExecutionId} timed out after {Duration}ms",
+                        job.Id, execution.Id, stopwatch.ElapsedMilliseconds);
+
+                    if (shouldPublishEvents)
+                    {
+                        var timeoutRetryable = retryPolicy.RetryOnTimeout;
+                        willRetry = timeoutRetryable && attemptNumber <= retryPolicy.MaxRetries;
+
+                        await _eventPublisher!.PublishAsync(new JobExecutionFailedEvent
+                        {
+                            JobId = job.Id,
+                            ExecutionId = execution.Id,
+                            JobName = job.Name,
+                            ErrorMessage = execution.ErrorMessage,
+                            RetryAttempt = attemptNumber,
+                            WillRetry = willRetry
+                        });
+                    }
+
+                    finalExecution = execution;
+                }
+                catch (Exception ex)
+                {
+                    stopwatch.Stop();
+                    execution.MarkAsFailed(ex.Message, ex.StackTrace, true);
+
+                    _logger?.LogError(ex, "Job {JobId} execution {ExecutionId} failed with error: {Message}",
+                        job.Id, execution.Id, ex.Message);
+
+                    if (shouldPublishEvents)
+                    {
+                        // Determine if this exception type should be retried
+                        bool shouldRetry = retryPolicy.ShouldRetryOnException(ex.GetType().FullName ?? ex.GetType().Name);
+                        willRetry = shouldRetry && attemptNumber <= retryPolicy.MaxRetries;
+
+                        await _eventPublisher!.PublishAsync(new JobExecutionFailedEvent
+                        {
+                            JobId = job.Id,
+                            ExecutionId = execution.Id,
+                            JobName = job.Name,
+                            ErrorMessage = ex.Message,
+                            RetryAttempt = attemptNumber,
+                            WillRetry = willRetry
+                        });
+                    }
+                }
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            finally
             {
-                stopwatch.Stop();
-                execution.MarkAsCompleted(ExecutionStatus.Cancelled);
-                execution.ErrorMessage = "Execution cancelled by caller";
+                _concurrencyManager.DecrementConcurrencyCount(job.Id);
 
-                _logger?.LogWarning("Job {JobId} execution {ExecutionId} was cancelled after {Duration}ms",
-                    job.Id, execution.Id, stopwatch.ElapsedMilliseconds);
+                job.UpdateExecutionMetrics(finalExecution?.Status == ExecutionStatus.Success);
+                job.LastExecutedAt = DateTime.UtcNow;
+
+                _executionRepository.Update(execution);
+                _jobRepository.Update(job);
+                await _executionRepository.SaveChangesAsync();
             }
-            catch (OperationCanceledException)
+
+            // If execution failed and we should retry, wait for the backoff period
+            if (finalExecution?.Status == ExecutionStatus.Failed && willRetry && attemptNumber <= retryPolicy.MaxRetries)
             {
-                stopwatch.Stop();
-                execution.MarkAsCompleted(ExecutionStatus.TimedOut);
-                execution.ErrorMessage = $"Execution timed out after {job.ExecutionTimeoutSeconds} seconds";
+                int backoffSeconds = retryPolicy.CalculateBackoffDelay(attemptNumber);
+                _logger?.LogInformation("Job {JobId} will retry in {BackoffSeconds}s (attempt {Attempt}/{MaxAttempts})",
+                    job.Id, backoffSeconds, attemptNumber, retryPolicy.MaxRetries);
 
-                _logger?.LogWarning("Job {JobId} execution {ExecutionId} timed out after {Duration}ms",
-                    job.Id, execution.Id, stopwatch.ElapsedMilliseconds);
+                await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), cancellationToken);
             }
-            catch (Exception ex)
-            {
-                stopwatch.Stop();
-                execution.MarkAsFailed(ex.Message, ex.StackTrace, true);
 
-                _logger?.LogError(ex, "Job {JobId} execution {ExecutionId} failed with error: {Message}",
-                    job.Id, execution.Id, ex.Message);
-            }
-        }
-        finally
+        } while (willRetry && attemptNumber <= retryPolicy.MaxRetries);
+
+        // If all retries exhausted and execution failed, publish exhausted event
+        if (finalExecution?.Status == ExecutionStatus.Failed && attemptNumber > retryPolicy.MaxRetries)
         {
-            _concurrencyManager.DecrementConcurrencyCount(job.Id);
-
-            job.UpdateExecutionMetrics(execution.Status == ExecutionStatus.Success);
-            job.LastExecutedAt = DateTime.UtcNow;
-
-            _executionRepository.Update(execution);
-            _jobRepository.Update(job);
-            await _executionRepository.SaveChangesAsync();
+            if (shouldPublishEvents)
+            {
+                await _eventPublisher!.PublishAsync(new JobExecutionExhaustedEvent
+                {
+                    JobId = job.Id,
+                    ExecutionId = finalExecution.Id,
+                    JobName = job.Name,
+                    ErrorMessage = finalExecution.ErrorMessage ?? "All retry attempts exhausted",
+                    TotalAttempts = attemptNumber,
+                    MaxRetries = retryPolicy.MaxRetries
+                });
+            }
         }
 
-        return execution;
+        return finalExecution ?? throw new ExecutionException("Job execution failed to produce a result", Guid.Empty, job.Id);
     }
 
     /// <summary>
