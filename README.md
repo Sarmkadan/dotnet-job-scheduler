@@ -1,4 +1,331 @@
-// ... existing content ...
+## Getting Started
+
+The scheduler runs jobs on cron schedules, retries failed runs with a configurable backoff, and persists jobs and executions in SQLite through EF Core. It targets .NET 10.
+
+Add the library to your project with a project reference to `src/JobScheduler.Core/JobScheduler.Core.csproj`, for example `dotnet add reference <path>/src/JobScheduler.Core/JobScheduler.Core.csproj`. The snippets assume a project from `dotnet new console` or `dotnet new web`, with implicit usings and nullable reference types enabled.
+
+Key types:
+
+- `JobSchedulerBuilder` and `AddJobScheduler()` - configuration and DI registration.
+- `SchedulerHostedService` - the single polling loop. It checks for due jobs and retries every 5 seconds. Register it with `AddHostedService<SchedulerHostedService>()`.
+- `JobSchedulerService` - creates, updates, and queries jobs and executions.
+- `ExecutionTracker` - per-job snapshot of the last run and success/failure counts.
+- `IJobHandler` - the interface your job code implements.
+
+Job code is an `IJobHandler`. The scheduler creates handlers with `Activator.CreateInstance`, or with a constructor that takes a `string` (the job's `HandlerParameters`), so handlers do not get constructor injection. `Job.HandlerType` is the handler's full name, or its assembly-qualified name.
+
+### 1. Minimal console app
+
+The library has no delegate-based job registration. The sample uses a small `LambdaJob` adapter: the job's `HandlerParameters` is a key into a dictionary of lambdas.
+
+```csharp
+using System.Collections.Concurrent;
+using JobScheduler.Core;
+using JobScheduler.Core.Configuration;
+using JobScheduler.Core.Data;
+using JobScheduler.Core.Data.Repositories;
+using JobScheduler.Core.Domain.Entities;
+using JobScheduler.Core.Services;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+
+LambdaJob.Actions["hello"] = async ct =>
+{
+    Console.WriteLine($"Hello from the scheduler at {DateTime.UtcNow:HH:mm:ss}");
+    await Task.Delay(100, ct);
+    return "done";
+};
+
+var builder = Host.CreateApplicationBuilder(args);
+builder.Services.AddJobScheduler(new JobSchedulerBuilder()
+    .WithStore(new SqliteJobStore("Data Source=scheduler.db"))
+    .WithMaxConcurrency(4)
+    .Build());
+builder.Services.AddHostedService<SchedulerHostedService>();
+
+using var host = builder.Build();
+
+// The repository ships no EF migrations, so create the schema directly.
+using (var setup = host.Services.CreateScope())
+{
+    await setup.ServiceProvider.GetRequiredService<JobSchedulerContext>().Database.EnsureCreatedAsync();
+}
+
+using (var scope = host.Services.CreateScope())
+{
+    var jobs = scope.ServiceProvider.GetRequiredService<IJobRepository>();
+    if (await jobs.GetByNameAsync("hello") is null)
+    {
+        var scheduler = scope.ServiceProvider.GetRequiredService<JobSchedulerService>();
+        await scheduler.CreateJobAsync(new Job
+        {
+            Name = "hello",
+            CronExpression = "* * * * *", // every minute
+            HandlerType = typeof(LambdaJob).AssemblyQualifiedName!,
+            HandlerParameters = "hello",
+        });
+    }
+}
+
+await host.StartAsync();
+Console.WriteLine("Scheduler running. Press Enter to stop.");
+Console.ReadLine();
+await host.StopAsync();
+
+public sealed class LambdaJob(string key) : IJobHandler
+{
+    public static readonly ConcurrentDictionary<string, Func<CancellationToken, Task<string>>> Actions = new();
+
+    public Task<string> ExecuteAsync(Job job, CancellationToken cancellationToken) =>
+        Actions[key](cancellationToken);
+}
+```
+
+### 2. ASP.NET Core: hosted service and jobs from configuration
+
+`SchedulerHostedService` is registered as an `IHostedService`, so the scheduler starts and stops with the web host. Jobs are read from the `Scheduler:Jobs` section of `appsettings.json` at startup. Jobs whose names already exist are skipped, so restarts do not create duplicates.
+
+`appsettings.json`:
+
+```json
+{
+  "ConnectionStrings": {
+    "Scheduler": "Data Source=scheduler.db"
+  },
+  "Scheduler": {
+    "MaxConcurrency": 4,
+    "Jobs": [
+      {
+        "Name": "nightly-report",
+        "CronExpression": "0 2 * * *",
+        "HandlerType": "NightlyReportJob",
+        "MaxRetries": 3,
+        "RetryBackoffSeconds": 10
+      }
+    ]
+  }
+}
+```
+
+`Program.cs`:
+
+```csharp
+using JobScheduler.Core;
+using JobScheduler.Core.Configuration;
+using JobScheduler.Core.Data;
+using JobScheduler.Core.Data.Repositories;
+using JobScheduler.Core.Domain.Entities;
+using JobScheduler.Core.Services;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddJobScheduler(new JobSchedulerBuilder()
+    .WithStore(new SqliteJobStore(builder.Configuration.GetConnectionString("Scheduler")!))
+    .WithMaxConcurrency(builder.Configuration.GetValue("Scheduler:MaxConcurrency", 4))
+    .Build());
+
+builder.Services.AddHostedService<SchedulerHostedService>();
+
+var app = builder.Build();
+
+// The repository ships no EF migrations, so create the schema directly.
+using (var setup = app.Services.CreateScope())
+{
+    await setup.ServiceProvider.GetRequiredService<JobSchedulerContext>().Database.EnsureCreatedAsync();
+}
+
+using (var scope = app.Services.CreateScope())
+{
+    var jobs = scope.ServiceProvider.GetRequiredService<IJobRepository>();
+    var scheduler = scope.ServiceProvider.GetRequiredService<JobSchedulerService>();
+    var settings = app.Configuration.GetSection("Scheduler:Jobs").Get<List<JobSettings>>() ?? [];
+
+    foreach (var entry in settings)
+    {
+        if (await jobs.GetByNameAsync(entry.Name) is not null)
+        {
+            continue;
+        }
+
+        await scheduler.CreateJobAsync(new Job
+        {
+            Name = entry.Name,
+            CronExpression = entry.CronExpression,
+            HandlerType = entry.HandlerType,
+            MaxRetries = entry.MaxRetries,
+            RetryBackoffSeconds = entry.RetryBackoffSeconds,
+        }, createdBy: "appsettings");
+    }
+}
+
+app.Run();
+
+public sealed class JobSettings
+{
+    public string Name { get; set; } = string.Empty;
+    public string CronExpression { get; set; } = string.Empty;
+    public string HandlerType { get; set; } = string.Empty;
+    public int MaxRetries { get; set; }
+    public int RetryBackoffSeconds { get; set; } = 5;
+}
+
+// Handler types are resolved by name across loaded assemblies, so the plain name in
+// appsettings.json ("NightlyReportJob") is enough.
+public sealed class NightlyReportJob : IJobHandler
+{
+    public Task<string> ExecuteAsync(Job job, CancellationToken cancellationToken) =>
+        Task.FromResult("report written");
+}
+```
+
+### 3. Retry policy with exponential backoff
+
+A job can carry a `RetryPolicy`. Without one, the job's `MaxRetries` and `RetryBackoffSeconds` are used. The delay before retry is `InitialBackoffSeconds × BackoffMultiplier^(n−1)`, capped at `MaxBackoffSeconds`.
+
+```csharp
+using JobScheduler.Core;
+using JobScheduler.Core.Configuration;
+using JobScheduler.Core.Data;
+using JobScheduler.Core.Data.Repositories;
+using JobScheduler.Core.Domain.Entities;
+using JobScheduler.Core.Services;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+
+var builder = Host.CreateApplicationBuilder(args);
+builder.Services.AddJobScheduler(new JobSchedulerBuilder()
+    .WithStore(new SqliteJobStore("Data Source=scheduler.db"))
+    .Build());
+builder.Services.AddHostedService<SchedulerHostedService>();
+
+using var host = builder.Build();
+
+// The repository ships no EF migrations, so create the schema directly.
+using (var setup = host.Services.CreateScope())
+{
+    await setup.ServiceProvider.GetRequiredService<JobSchedulerContext>().Database.EnsureCreatedAsync();
+}
+
+using (var scope = host.Services.CreateScope())
+{
+    var jobs = scope.ServiceProvider.GetRequiredService<IJobRepository>();
+    if (await jobs.GetByNameAsync("sync-inventory") is null)
+    {
+        var scheduler = scope.ServiceProvider.GetRequiredService<JobSchedulerService>();
+        await scheduler.CreateJobAsync(new Job
+        {
+            Name = "sync-inventory",
+            CronExpression = "0 * * * *", // hourly, at minute 0
+            HandlerType = typeof(SyncInventoryJob).AssemblyQualifiedName!,
+            RetryPolicy = new RetryPolicy
+            {
+                MaxRetries = 5,                       // retries after the first failed attempt
+                Strategy = BackoffStrategy.Exponential,
+                InitialBackoffSeconds = 10,           // first retry waits 10 s
+                BackoffMultiplier = 2.0,              // then 20 s, 40 s, 80 s, ...
+                MaxBackoffSeconds = 600,              // never wait longer than 10 min
+            },
+        });
+    }
+}
+
+await host.StartAsync();
+Console.WriteLine("Scheduler running. Press Enter to stop.");
+Console.ReadLine();
+await host.StopAsync();
+
+public sealed class SyncInventoryJob : IJobHandler
+{
+    public Task<string> ExecuteAsync(Job job, CancellationToken cancellationToken) =>
+        throw new InvalidOperationException("Inventory service unavailable");
+}
+```
+
+### 4. Querying execution status and history
+
+`ExecutionTracker` is not registered by `AddJobScheduler()`, so the sample registers it. `AddJobSchedulerHealthCheck()` also registers it, plus a health check.
+
+`GetSnapshotAsync()` returns one `JobExecutionSnapshot` per job with the last run's start time and status, success and failure counts, and average duration of successful runs. `GetExecutionHistoryAsync()` returns the most recent executions of one job, newest first.
+
+```csharp
+using JobScheduler.Core;
+using JobScheduler.Core.Configuration;
+using JobScheduler.Core.Data;
+using JobScheduler.Core.Data.Repositories;
+using JobScheduler.Core.Services;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+
+var builder = Host.CreateApplicationBuilder(args);
+builder.Services.AddJobScheduler(new JobSchedulerBuilder()
+    .WithStore(new SqliteJobStore("Data Source=scheduler.db"))
+    .Build());
+builder.Services.AddScoped<ExecutionTracker>();
+
+using var host = builder.Build();
+
+// The repository ships no EF migrations, so create the schema directly.
+using (var setup = host.Services.CreateScope())
+{
+    await setup.ServiceProvider.GetRequiredService<JobSchedulerContext>().Database.EnsureCreatedAsync();
+}
+
+using var scope = host.Services.CreateScope();
+var jobs = scope.ServiceProvider.GetRequiredService<IJobRepository>();
+var scheduler = scope.ServiceProvider.GetRequiredService<JobSchedulerService>();
+var tracker = scope.ServiceProvider.GetRequiredService<ExecutionTracker>();
+
+var job = await jobs.GetByNameAsync("hello");
+if (job is null)
+{
+    Console.WriteLine("Job 'hello' not found. Run the minimal console app first.");
+    return;
+}
+
+// Last run status and counters.
+var snapshots = await tracker.GetSnapshotAsync();
+if (snapshots.TryGetValue(job.Id, out var snapshot))
+{
+    Console.WriteLine($"{snapshot.JobName}: last run {snapshot.LastRunAt:O} status={snapshot.LastStatus}");
+    Console.WriteLine($"  ok={snapshot.SuccessCount} failed={snapshot.FailureCount} " +
+                      $"avg={snapshot.AverageDurationMs} ms running={snapshot.CurrentlyRunning}");
+}
+
+// The ten most recent executions, newest first.
+var history = await scheduler.GetExecutionHistoryAsync(job.Id, limit: 10);
+foreach (var execution in history)
+{
+    Console.WriteLine($"{execution.StartedAt:O} {execution.Status,-8} attempt={execution.AttemptNumber} " +
+                      $"{execution.DurationMilliseconds} ms {execution.ErrorMessage}");
+}
+```
+
+### Cron format
+
+Schedules use five fields separated by spaces. Seconds are not supported.
+
+| Position | Field | Allowed values | Notes |
+|---|---|---|---|
+| 1 | Minute | `0`-`59` | |
+| 2 | Hour | `0`-`23` | |
+| 3 | Day of month | `1`-`31` | |
+| 4 | Month | `1`-`12` or `JAN`-`DEC` | Names are case-insensitive. |
+| 5 | Day of week | `0`-`6` or `SUN`-`SAT` | `0` and `SUN` are Sunday. `7` is rejected. |
+
+Each field accepts `*` (any), lists (`1,3,5`), ranges (`1-5`), and steps (`*/15`, `0-30/10`).
+
+| Expression | Meaning |
+|---|---|
+| `* * * * *` | Every minute |
+| `*/15 * * * *` | Every 15 minutes |
+| `0 */2 * * *` | Every two hours, on the hour |
+| `0 9 * * 1-5` | 09:00 on weekdays |
+| `0 0 * * SUN` | Midnight every Sunday |
+| `0 2 1,15 * *` | 02:00 on the 1st and 15th of each month |
+
+Expressions are evaluated in UTC unless the job's `TimeZoneId` is set to an IANA zone such as `America/New_York`.
+
+Not supported: six-field (seconds) expressions, `L`, `W`, and `#`.
 
 ## HelloWorldJobHandlerExtensions
 
