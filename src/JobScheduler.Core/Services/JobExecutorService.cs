@@ -5,10 +5,12 @@
 // =====================================================================
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using JobScheduler.Core.Constants;
 using JobScheduler.Core.Data.Repositories;
 using JobScheduler.Core.Domain.Entities;
@@ -39,7 +41,7 @@ public class JobExecutorService
     private readonly IExecutionRepository _executionRepository;
     private readonly ConcurrencyManager _concurrencyManager;
     private readonly IEventPublisher? _eventPublisher;
-    private readonly ILogger<JobExecutorService>? _logger;
+    private readonly ILogger<JobExecutorService> _logger;
 
     /// <summary>
     /// Creates an executor service without a logger.
@@ -81,7 +83,7 @@ public class JobExecutorService
         _executionRepository = executionRepository ?? throw new ArgumentNullException(nameof(executionRepository));
         _concurrencyManager = concurrencyManager ?? throw new ArgumentNullException(nameof(concurrencyManager));
         _eventPublisher = eventPublisher;
-        _logger = logger;
+        _logger = logger ?? NullLogger<JobExecutorService>.Instance;
     }
 
     /// <summary>
@@ -144,6 +146,16 @@ public class JobExecutorService
                 AttemptNumber = attemptNumber
             };
 
+            // One logging scope per execution attempt: every log line emitted while this attempt
+            // runs (including the retry-backoff message) carries these structured properties.
+            using var executionScope = _logger.BeginScope(new Dictionary<string, object>
+            {
+                ["JobId"] = job.Id,
+                ["JobName"] = job.Name,
+                ["ExecutionId"] = execution.Id,
+                ["Attempt"] = attemptNumber
+            });
+
             _concurrencyManager.IncrementConcurrencyCount(job.Id);
 
             try
@@ -151,8 +163,7 @@ public class JobExecutorService
                 await _executionRepository.AddAsync(execution);
                 await _executionRepository.SaveChangesAsync();
 
-                _logger?.LogInformation("Starting execution {ExecutionId} for job {JobId} ({JobName}) - Attempt {Attempt}",
-                    execution.Id, job.Id, job.Name, attemptNumber);
+                SchedulerLog.ExecutionStarted(_logger, execution.Id, job.Id, job.Name, attemptNumber);
 
                 if (shouldPublishEvents)
                 {
@@ -179,8 +190,7 @@ public class JobExecutorService
                     execution.SetOutput(result);
                     execution.MarkAsCompleted(ExecutionStatus.Success);
 
-                    _logger?.LogInformation("Job {JobId} execution {ExecutionId} completed successfully in {Duration}ms",
-                        job.Id, execution.Id, stopwatch.ElapsedMilliseconds);
+                    SchedulerLog.ExecutionCompleted(_logger, job.Id, execution.Id, stopwatch.ElapsedMilliseconds, attemptNumber);
 
                     if (shouldPublishEvents)
                     {
@@ -204,8 +214,7 @@ public class JobExecutorService
                     execution.MarkAsCompleted(ExecutionStatus.Cancelled);
                     execution.ErrorMessage = "Execution cancelled by caller";
 
-                    _logger?.LogWarning(ex, "Job {JobId} execution {ExecutionId} was cancelled after {Duration}ms",
-                        job.Id, execution.Id, stopwatch.ElapsedMilliseconds);
+                    SchedulerLog.ExecutionCancelled(_logger, ex, job.Id, execution.Id, stopwatch.ElapsedMilliseconds, attemptNumber);
 
                     if (shouldPublishEvents)
                     {
@@ -234,8 +243,7 @@ public class JobExecutorService
                     execution.MarkAsCompleted(ExecutionStatus.TimedOut);
                     execution.ErrorMessage = $"Execution timed out after {job.ExecutionTimeoutSeconds} seconds";
 
-                    _logger?.LogWarning(ex, "Job {JobId} execution {ExecutionId} timed out after {Duration}ms",
-                        job.Id, execution.Id, stopwatch.ElapsedMilliseconds);
+                    SchedulerLog.ExecutionTimedOut(_logger, ex, job.Id, execution.Id, stopwatch.ElapsedMilliseconds, attemptNumber);
 
                     if (shouldPublishEvents)
                     {
@@ -273,8 +281,7 @@ public class JobExecutorService
                     stopwatch.Stop();
                     execution.MarkAsFailed(ex.Message, ex.StackTrace, true);
 
-                    _logger?.LogError(ex, "Job {JobId} execution {ExecutionId} failed with error: {Message}",
-                        job.Id, execution.Id, ex.Message);
+                    SchedulerLog.ExecutionFailed(_logger, ex, job.Id, execution.Id, stopwatch.ElapsedMilliseconds, attemptNumber, ex.Message);
 
                     if (shouldPublishEvents)
                     {
@@ -312,8 +319,7 @@ public class JobExecutorService
             if (finalExecution?.Status == ExecutionStatus.Failed && willRetry && attemptNumber <= retryPolicy.MaxRetries)
             {
                 int backoffSeconds = retryPolicy.CalculateBackoffDelay(attemptNumber);
-                _logger?.LogInformation("Job {JobId} will retry in {BackoffSeconds}s (attempt {Attempt}/{MaxAttempts})",
-                    job.Id, backoffSeconds, attemptNumber, retryPolicy.MaxRetries);
+                SchedulerLog.ExecutionRetryScheduled(_logger, job.Id, backoffSeconds, attemptNumber, retryPolicy.MaxRetries);
 
                 await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), cancellationToken);
             }

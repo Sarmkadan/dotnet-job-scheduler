@@ -112,7 +112,12 @@ public sealed class SchedulerHostedService : BackgroundService
     /// <returns>A task representing the asynchronous operation.</returns>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _logger.LogInformation("Scheduler hosted service started");
+        SchedulerLog.SchedulerStarted(_logger);
+
+        // WHY: the loop can end two ways on shutdown: the cancelled Task.Delay throws, or the
+        // stop is requested before the first tick and the while condition exits quietly.
+        // Both must log the stop, so the stop is logged after the loop rather than only in the catch.
+        var loopFailed = false;
 
         try
         {
@@ -131,12 +136,7 @@ public sealed class SchedulerHostedService : BackgroundService
                 if ((executions.Any() || retries.Any()) && !stoppingToken.IsCancellationRequested)
                 {
                     var stats = await schedulerService.GetSchedulerStatisticsAsync();
-                    _logger.LogDebug(
-                        "Scheduler stats - Jobs: {TotalJobs}, Running: {Running}, Total Executions: {Total}, Success Rate: {Rate:F1}%",
-                        stats.TotalJobs,
-                        stats.RunningExecutions,
-                        stats.TotalExecutions,
-                        stats.AverageSuccessRate);
+                    SchedulerLog.SchedulerStats(_logger, stats.TotalJobs, stats.RunningExecutions, stats.TotalExecutions, stats.AverageSuccessRate);
                 }
 
                 await Task.Delay(5000, stoppingToken);
@@ -144,14 +144,20 @@ public sealed class SchedulerHostedService : BackgroundService
         }
         catch (OperationCanceledException)
         {
-            _logger.LogInformation("Scheduler hosted service stopping - initiating graceful shutdown");
-            await GracefulShutdownAsync(stoppingToken);
+            // Cancelled during a tick or during the delay; handled by the shutdown path below.
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error in scheduler hosted service");
+            loopFailed = true;
+            SchedulerLog.SchedulerLoopFailed(_logger, ex);
             // Do not re-throw exceptions to prevent the hosted service from terminating
             // This allows the scheduler to continue running even if individual jobs fail
+        }
+
+        if (!loopFailed)
+        {
+            SchedulerLog.SchedulerStopping(_logger);
+            await GracefulShutdownAsync(stoppingToken);
         }
     }
 
@@ -163,8 +169,7 @@ public sealed class SchedulerHostedService : BackgroundService
     /// <returns>A task representing the asynchronous operation.</returns>
     private async Task GracefulShutdownAsync(CancellationToken stoppingToken)
     {
-        _logger.LogInformation("Graceful shutdown initiated - allowing in-flight jobs to complete within {Timeout} seconds",
-            _gracefulShutdownTimeout.TotalSeconds);
+        SchedulerLog.GracefulShutdownStarted(_logger, _gracefulShutdownTimeout.TotalSeconds);
 
         var shutdownCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         var shutdownTask = Task.Delay(_gracefulShutdownTimeout, shutdownCts.Token);
@@ -174,16 +179,16 @@ public sealed class SchedulerHostedService : BackgroundService
             // Wait for the graceful shutdown period to complete
             await shutdownTask;
 
-            _logger.LogInformation("Graceful shutdown period completed - all in-flight jobs should have finished");
+            SchedulerLog.GracefulShutdownCompleted(_logger);
         }
         catch (OperationCanceledException)
         {
             // This means we're being cancelled before the timeout
-            _logger.LogDebug("Graceful shutdown cancelled before timeout");
+            SchedulerLog.GracefulShutdownCancelled(_logger);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error during graceful shutdown");
+            SchedulerLog.GracefulShutdownFailed(_logger, ex);
         }
         finally
         {

@@ -10,6 +10,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using JobScheduler.Core.Constants;
 using JobScheduler.Core.Controllers;
 using JobScheduler.Core.Data.Repositories;
@@ -31,7 +32,7 @@ public sealed class JobSchedulerService
     private readonly CronExpressionService _cronService;
     private readonly RetryService _retryService;
     private readonly ConcurrencyManager _concurrencyManager;
-    private readonly ILogger<JobSchedulerService>? _logger;
+    private readonly ILogger<JobSchedulerService> _logger;
 
     /// <summary>Default limit for execution history records</summary>
     private const int DefaultExecutionHistoryLimit = 20;
@@ -80,7 +81,7 @@ public sealed class JobSchedulerService
         _cronService = cronService;
         _retryService = retryService;
         _concurrencyManager = concurrencyManager;
-        _logger = logger;
+        _logger = logger ?? NullLogger<JobSchedulerService>.Instance;
     }
 
     /// <summary>
@@ -121,8 +122,7 @@ public sealed class JobSchedulerService
         await _jobRepository.AddAsync(job);
         await _jobRepository.SaveChangesAsync();
 
-        _logger?.LogInformation("Job {JobId} ({JobName}) created and scheduled for {NextExecution}",
-            job.Id, job.Name, job.NextExecutionAt);
+        SchedulerLog.JobScheduled(_logger, job.Id, job.Name, job.NextExecutionAt);
 
         return job;
     }
@@ -147,7 +147,7 @@ public sealed class JobSchedulerService
                 // Check if job can execute based on concurrency and job-specific constraints
                 if (!await _concurrencyManager.CanExecuteAsync(job))
                 {
-                    _logger?.LogDebug("Job {JobId} skipped: concurrency limit reached", job.Id);
+                    SchedulerLog.JobSkippedConcurrencyLimit(_logger, job.Id);
                     continue;
                 }
 
@@ -155,8 +155,7 @@ public sealed class JobSchedulerService
                 var currentRunningCount = await _executionRepository.GetCurrentlyRunningCountAsync(job.Id);
                 if (!job.CanExecuteNow(currentRunningCount))
                 {
-                    _logger?.LogDebug("Job {JobId} skipped: job state prevents execution (active: {IsActive}, suspended: {IsSuspended}, current concurrent: {CurrentCount})",
-                        job.Id, job.IsActive, job.Status == JobStatus.Suspended, currentRunningCount);
+                    SchedulerLog.JobSkippedStateConstraint(_logger, job.Id, job.IsActive, job.Status == JobStatus.Suspended, currentRunningCount);
                     continue;
                 }
 
@@ -177,11 +176,11 @@ public sealed class JobSchedulerService
             {
                 // ConcurrencyException means another scheduler instance claimed this job.
                 // This is expected in a distributed environment and should not be treated as an error.
-                _logger?.LogDebug(ex, "Job {JobId} skipped: another scheduler instance claimed the job", job.Id);
+                SchedulerLog.JobSkippedClaimedElsewhere(_logger, ex, job.Id);
             }
             catch (Exception ex)
             {
-                _logger?.LogError(ex, "Error executing job {JobId}", job.Id);
+                SchedulerLog.JobDueFailed(_logger, ex, job.Id);
             }
         }
 
@@ -195,7 +194,7 @@ public sealed class JobSchedulerService
             {
                 if (!await _concurrencyManager.CanExecuteAsync(job))
                 {
-                    _logger?.LogDebug("Job {JobId} skipped: concurrency limit reached", job.Id);
+                    SchedulerLog.JobSkippedConcurrencyLimit(_logger, job.Id);
                     continue;
                 }
 
@@ -203,8 +202,7 @@ public sealed class JobSchedulerService
                 var currentRunningCount = await _executionRepository.GetCurrentlyRunningCountAsync(job.Id);
                 if (!job.CanExecuteNow(currentRunningCount))
                 {
-                    _logger?.LogDebug("Job {JobId} skipped: job state prevents execution (active: {IsActive}, suspended: {IsSuspended}, current concurrent: {CurrentCount})",
-                        job.Id, job.IsActive, job.Status == JobStatus.Suspended, currentRunningCount);
+                    SchedulerLog.JobSkippedStateConstraint(_logger, job.Id, job.IsActive, job.Status == JobStatus.Suspended, currentRunningCount);
                     continue;
                 }
 
@@ -212,13 +210,13 @@ public sealed class JobSchedulerService
                 switch (job.MisfirePolicy)
                 {
                     case MisfirePolicy.FireOnceNow:
-                        _logger?.LogInformation("Job {JobId} ({JobName}) misfired but will execute once now (MisfirePolicy.FireOnceNow)", job.Id, job.Name);
+                        SchedulerLog.JobMisfiredFireOnceNow(_logger, job.Id, job.Name);
                         var execution = await _executorService.ExecuteJobAsync(job, cancellationToken);
                         executions.Add(execution);
                         break;
 
                     case MisfirePolicy.SkipToNext:
-                        _logger?.LogInformation("Job {JobId} ({JobName}) misfired - skipping to next execution (MisfirePolicy.SkipToNext)", job.Id, job.Name);
+                        SchedulerLog.JobMisfiredSkipToNext(_logger, job.Id, job.Name);
                         // Update next execution time to the next scheduled time from the original NextExecutionAt
                         if (job.NextExecutionAt.HasValue)
                         {
@@ -231,7 +229,7 @@ public sealed class JobSchedulerService
                         break;
 
                     case MisfirePolicy.FireAll:
-                        _logger?.LogInformation("Job {JobId} ({JobName}) misfired - will execute all missed occurrences (MisfirePolicy.FireAll)", job.Id, job.Name);
+                        SchedulerLog.JobMisfiredFireAll(_logger, job.Id, job.Name);
                         // For FireAll, we execute once now and schedule the next occurrence
                         var fireAllExecution = await _executorService.ExecuteJobAsync(job, cancellationToken);
                         executions.Add(fireAllExecution);
@@ -240,11 +238,11 @@ public sealed class JobSchedulerService
             }
             catch (ConcurrencyException ex)
             {
-                _logger?.LogDebug(ex, "Job {JobId} skipped: another scheduler instance claimed the job", job.Id);
+                SchedulerLog.JobSkippedClaimedElsewhere(_logger, ex, job.Id);
             }
             catch (Exception ex)
             {
-                _logger?.LogError(ex, "Error handling misfired job {JobId}", job.Id);
+                SchedulerLog.MisfiredJobFailed(_logger, ex, job.Id);
             }
         }
 
@@ -316,7 +314,7 @@ public sealed class JobSchedulerService
         var history = JobScheduleHistory.CreateCronChange(jobId, oldCron, newCronExpression, changedBy);
         // Note: Add to context and save if using history tracking
 
-        _logger?.LogInformation("Job {JobId} schedule updated from '{OldCron}' to '{NewCron}'", jobId, oldCron, newCronExpression);
+        SchedulerLog.JobScheduleUpdated(_logger, jobId, oldCron, newCronExpression);
 
         return job;
     }
@@ -341,7 +339,7 @@ public sealed class JobSchedulerService
         _jobRepository.Update(job);
         await _jobRepository.SaveChangesAsync();
 
-        _logger?.LogInformation("Job {JobId} suspended (reason: {Reason})", jobId, reason ?? "Not specified");
+        SchedulerLog.JobSuspended(_logger, jobId, reason ?? "Not specified");
 
         return job;
     }
@@ -368,7 +366,7 @@ public sealed class JobSchedulerService
         _jobRepository.Update(job);
         await _jobRepository.SaveChangesAsync();
 
-        _logger?.LogInformation("Job {JobId} resumed", jobId);
+        SchedulerLog.JobResumed(_logger, jobId);
 
         return job;
     }
@@ -386,7 +384,7 @@ public sealed class JobSchedulerService
         _jobRepository.Remove(job);
         await _jobRepository.SaveChangesAsync();
 
-        _logger?.LogInformation("Job {JobId} deleted", jobId);
+        SchedulerLog.JobDeleted(_logger, jobId);
     }
 
     /// <summary>
@@ -541,7 +539,7 @@ public sealed class JobSchedulerService
         _jobRepository.Update(job);
         await _jobRepository.SaveChangesAsync();
 
-        _logger?.LogInformation("Job {JobId} updated", jobId);
+        SchedulerLog.JobUpdated(_logger, jobId);
 
         return job;
     }
@@ -558,7 +556,7 @@ public sealed class JobSchedulerService
         _jobRepository.Remove(job);
         await _jobRepository.SaveChangesAsync();
 
-        _logger?.LogInformation("Job {JobId} deleted by {DeletedBy}", jobId, deletedBy ?? "unknown");
+        SchedulerLog.JobDeletedBy(_logger, jobId, deletedBy ?? "unknown");
 
         return true;
     }
