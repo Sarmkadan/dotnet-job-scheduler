@@ -11,6 +11,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
+using JobScheduler.Core.Abstractions;
 using JobScheduler.Core.Constants;
 using JobScheduler.Core.Data;
 using JobScheduler.Core.Data.Repositories;
@@ -44,12 +45,40 @@ public static class DependencyInjectionExtensions
         var options = new JobSchedulerOptions();
         configureOptions?.Invoke(options);
 
-        // Configure database
+        return services.AddJobScheduler(options);
+    }
+
+    /// <summary>
+    /// Adds all job scheduler services using a prebuilt <see cref="JobSchedulerOptions"/>,
+    /// typically produced by <see cref="JobSchedulerBuilder.Build"/>.
+    /// </summary>
+    /// <param name="services">The <see cref="IServiceCollection"/> to add services to.</param>
+    /// <param name="options">The validated scheduler options to register.</param>
+    /// <returns>The <see cref="IServiceCollection"/> so that additional calls can be chained.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="services"/> or <paramref name="options"/> is <see langword="null"/>.</exception>
+    public static IServiceCollection AddJobScheduler(
+        this IServiceCollection services,
+        JobSchedulerOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(options);
+
+        // Configure database: an explicit IJobStore wins; otherwise fall back to the connection string.
         services.AddDbContext<JobSchedulerContext>(dbOptions =>
         {
+            if (options.Store is { } store)
+            {
+                store.Configure(dbOptions);
+                return;
+            }
+
             ArgumentException.ThrowIfNullOrWhiteSpace(options.ConnectionString);
             dbOptions.UseSqlite(options.ConnectionString);
         });
+
+        // Composition-time values that consumers may resolve.
+        services.AddSingleton<ITimeProvider>(options.Clock);
+        services.AddSingleton(options.Notifications);
 
         // Register repositories
         services.AddScoped<IJobRepository, JobRepository>();
@@ -274,6 +303,29 @@ public sealed class JobSchedulerOptions
     /// Defaults to 30 s.
     /// </summary>
     public int LeaderElectionLeaseDurationSeconds { get; set; } = 30;
+
+    // ---- Composition (set via JobSchedulerBuilder) ----
+
+    /// <summary>
+    /// The persistence store. When set, it takes precedence over <see cref="ConnectionString"/>.
+    /// </summary>
+    public IJobStore? Store { get; set; }
+
+    /// <summary>
+    /// The clock used for scheduling decisions. Defaults to the system clock.
+    /// </summary>
+    public ITimeProvider Clock { get; set; } = SystemTimeProvider.Instance;
+
+    /// <summary>
+    /// Notification channel settings. Defaults to all channels disabled.
+    /// </summary>
+    public NotificationSettings Notifications { get; set; } = new();
+
+    /// <summary>
+    /// Creates a shallow copy of these options so that later changes to the source do not affect it.
+    /// </summary>
+    /// <returns>An independent copy of the options.</returns>
+    internal JobSchedulerOptions Snapshot() => (JobSchedulerOptions)MemberwiseClone();
 
     /// <summary>
     /// Returns a summary of the configured scheduler options.

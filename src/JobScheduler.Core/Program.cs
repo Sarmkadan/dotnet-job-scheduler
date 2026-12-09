@@ -11,6 +11,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using JobScheduler.Core.Configuration;
+using JobScheduler.Core.Data;
 using JobScheduler.Core.Services;
 
 namespace JobScheduler.Core;
@@ -66,13 +67,17 @@ public sealed class Program
                     logging.SetMinimumLevel(LogLevel.Information);
                 });
 
-                services.AddJobScheduler(options =>
-                {
-                    options.ConnectionString = "Data Source=scheduler.db";
-                    options.MaxConcurrentJobs = 10;
-                    options.DefaultTimeoutSeconds = 300;
-                    options.QueuePollIntervalMs = 5000;
-                });
+                var schedulerOptions = new JobSchedulerBuilder()
+                    .WithStore(new SqliteJobStore("Data Source=scheduler.db"))
+                    .WithMaxConcurrency(10)
+                    .Configure(options =>
+                    {
+                        options.DefaultTimeoutSeconds = 300;
+                        options.QueuePollIntervalMs = 5000;
+                    })
+                    .Build();
+
+                services.AddJobScheduler(schedulerOptions);
 
                 services.AddHostedService<SchedulerHostedService>();
             });
