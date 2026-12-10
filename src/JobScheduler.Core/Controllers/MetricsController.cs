@@ -69,13 +69,13 @@ public sealed class MetricsController : ControllerBase
     [Produces("text/plain")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status500InternalServerError)]
-    public async Task<IActionResult> GetMetrics()
+    public async Task<IActionResult> GetMetrics([FromQuery] string? status = null)
     {
         try
         {
             var sb = new StringBuilder();
 
-            await AppendJobMetricsAsync(sb);
+            await AppendJobMetricsAsync(sb, status);
             await AppendExecutionMetricsAsync(sb);
             await AppendQueueDepthMetricsAsync(sb);
             AppendPerformanceMetrics(sb);
@@ -100,9 +100,16 @@ public sealed class MetricsController : ControllerBase
     /// Appends job-related metrics to the string builder.
     /// Produces <c>job_scheduler_jobs_total</c> gauge metrics with labels for state (all, active, suspended, failed).
     /// </summary>
-    private async Task AppendJobMetricsAsync(StringBuilder sb)
+    /// <param name="sb">The string builder to append metrics to.</param>
+    /// <param name="status">Optional status filter for job metrics.</param>
+    private async Task AppendJobMetricsAsync(StringBuilder sb, string? status = null)
     {
         var jobs = (await _jobRepository.GetAllAsync()).ToList();
+
+        if (!string.IsNullOrWhiteSpace(status))
+        {
+            jobs = jobs.Where(j => j.Status.ToString().Equals(status, StringComparison.OrdinalIgnoreCase)).ToList();
+        }
 
         var total = jobs.Count;
         var active = jobs.Count(j => j.IsActive);
