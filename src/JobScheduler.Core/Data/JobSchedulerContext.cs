@@ -17,10 +17,10 @@ namespace JobScheduler.Core.Data;
 public sealed class JobSchedulerContext : DbContext
 {
     /// <summary>
-/// Initializes a new instance of the <see cref="JobSchedulerContext"/> class.
-/// </summary>
-/// <param name="options">The options for configuring the context.</param>
-public JobSchedulerContext(DbContextOptions<JobSchedulerContext> options) : base(options) { }
+    /// Initializes a new instance of the <see cref="JobSchedulerContext"/> class.
+    /// </summary>
+    /// <param name="options">The options for configuring the context.</param>
+    public JobSchedulerContext(DbContextOptions<JobSchedulerContext> options) : base(options) { }
 
     /// <summary>
     /// Gets or sets the DbSet for Job entities.
@@ -69,10 +69,10 @@ public JobSchedulerContext(DbContextOptions<JobSchedulerContext> options) : base
     }
 
     /// <summary>
-/// Configures the schema needed for the job scheduler entities and relationships.
-/// </summary>
-/// <param name="modelBuilder">The builder used to construct the model for the context.</param>
-protected override void OnModelCreating(ModelBuilder modelBuilder)
+    /// Configures the schema needed for the job scheduler entities and relationships.
+    /// </summary>
+    /// <param name="modelBuilder">The builder used to construct the model for the context.</param>
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
 
@@ -209,15 +209,15 @@ protected override void OnModelCreating(ModelBuilder modelBuilder)
     }
 
     /// <summary>
-/// Saves all changes to the database asynchronously.
-/// </summary>
-/// <param name="cancellationToken">A cancellation token that can be used to cancel the operation.</param>
-/// <returns>The number of state entries written to the database.</returns>
-public override async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
-{
-    UpdateAuditFields();
-    return await base.SaveChangesAsync(cancellationToken);
-}
+    /// Saves all changes to the database asynchronously.
+    /// </summary>
+    /// <param name="cancellationToken">A cancellation token that can be used to cancel the operation.</param>
+    /// <returns>The number of state entries written to the database.</returns>
+    public override async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
+    {
+        UpdateAuditFields();
+        return await base.SaveChangesAsync(cancellationToken);
+    }
 
     /// <summary>
     /// Updates audit fields (CreatedAt, UpdatedAt) before saving.
