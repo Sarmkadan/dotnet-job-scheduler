@@ -46,6 +46,7 @@ public static class StringExtensions
     /// Prevents UI overflow and database field size issues.
     /// </summary>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="input"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown if <paramref name="maxLength"/> is negative.</exception>
     public static string Truncate(this string input, int maxLength, bool addEllipsis = true)
     {
         ArgumentNullException.ThrowIfNull(input);
@@ -56,6 +57,34 @@ public static class StringExtensions
 
         var result = input.Substring(0, maxLength);
         return addEllipsis ? result + "..." : result;
+    }
+
+    /// <summary>
+    /// Truncates string to specified length and appends the given suffix.
+    /// Prevents UI overflow and database field size issues while preserving
+    /// a custom suffix/identifier.
+    /// </summary>
+    /// <exception cref="ArgumentNullException">Thrown if <paramref name="input"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown if <paramref name="maxLength"/> is negative.</exception>
+    public static string Truncate(this string input, int maxLength, string suffix)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxLength, 0);
+
+        if (string.IsNullOrEmpty(suffix))
+        {
+            return Truncate(input, maxLength, addEllipsis: true);
+        }
+
+        if (input.Length <= maxLength)
+            return input;
+
+        var truncatedLength = maxLength - suffix.Length;
+        if (truncatedLength <= 0)
+            return suffix;
+
+        var result = input.Substring(0, truncatedLength);
+        return result + suffix;
     }
 
     /// <summary>

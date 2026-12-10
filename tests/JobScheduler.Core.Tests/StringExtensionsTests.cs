@@ -50,6 +50,96 @@ public sealed class StringExtensionsTests
     }
 
     [Fact]
+    public void Truncate_WithSuffix_ReturnsTruncatedWithSuffix()
+    {
+        // Arrange
+        var input = "Hello, World!";
+        var maxLength = 10;
+        var suffix = "...";
+
+        // Act
+        var truncated = input.Truncate(maxLength, suffix);
+
+        // Assert
+        Assert.NotNull(truncated);
+        // maxLength=10, suffix="..." (3 chars) -> takes first 7 chars + suffix = "Hello, ..."
+        Assert.Equal("Hello, ...", truncated);
+        Assert.True(truncated.Length <= maxLength);
+    }
+
+    [Fact]
+    public void Truncate_WithSuffixLongerThanMaxLength_ReturnsSuffix()
+    {
+        // Arrange
+        var input = "Hello, World!";
+        var maxLength = 3;
+        var suffix = "...";
+
+        // Act
+        var truncated = input.Truncate(maxLength, suffix);
+
+        // Assert
+        Assert.NotNull(truncated);
+        Assert.Equal("...", truncated);
+    }
+
+    [Fact]
+    public void Truncate_WithEmptySuffix_FallsBackToEllipsis()
+    {
+        // Arrange
+        var input = "Hello, World!";
+        var maxLength = 5;
+        var suffix = "";
+
+        // Act
+        var truncated = input.Truncate(maxLength, suffix);
+
+        // Assert
+        Assert.NotNull(truncated);
+        Assert.Equal("Hello...", truncated);
+    }
+
+    [Fact]
+    public void Truncate_WithNullInput_ThrowsArgumentNullException()
+    {
+        // Arrange
+        string? input = null;
+        var maxLength = 5;
+        var suffix = "...";
+
+        // Act & Assert
+        Assert.Throws<ArgumentNullException>(() => input!.Truncate(maxLength, suffix));
+    }
+
+    [Fact]
+    public void Truncate_WithNegativeMaxLength_ThrowsArgumentOutOfRangeException()
+    {
+        // Arrange
+        var input = "Hello, World!";
+        var maxLength = -1;
+        var suffix = "...";
+
+        // Act & Assert
+        Assert.Throws<ArgumentOutOfRangeException>(() => input.Truncate(maxLength, suffix));
+    }
+
+    [Fact]
+    public void Truncate_WithInputShorterThanMaxLength_ReturnsOriginal()
+    {
+        // Arrange
+        var input = "Hi";
+        var maxLength = 10;
+        var suffix = "...";
+
+        // Act
+        var truncated = input.Truncate(maxLength, suffix);
+
+        // Assert
+        Assert.NotNull(truncated);
+        Assert.Equal("Hi", truncated);
+    }
+
+    [Fact]
     public void ToSlug_WithValidInput_ReturnsSlug()
     {
         // Arrange
