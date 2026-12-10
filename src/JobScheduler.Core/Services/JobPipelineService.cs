@@ -16,7 +16,7 @@ namespace JobScheduler.Core.Services;
 
 /// <summary>
 /// Manages job pipelines — ordered chains of jobs where each step is triggered
-/// only after the previous step succeeds.  Pipeline step ordering is enforced
+/// only after the previous step succeeds. Pipeline step ordering is enforced
 /// through <see cref="JobDependency"/> edges in the dependency graph.
 /// </summary>
 public sealed class JobPipelineService
