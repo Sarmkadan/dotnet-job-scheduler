@@ -134,6 +134,10 @@ public sealed class JobSchedulerService
     {
         var dueJobs = await _jobRepository.GetScheduledJobsForExecutionAsync();
         var misfiredJobs = await _jobRepository.GetMisfiredJobsAsync();
+        // Every misfired job is also returned by GetScheduledJobsForExecutionAsync. Misfired jobs are
+        // handled only in the misfire loop below, so they are excluded here to avoid firing them twice
+        // and bypassing their MisfirePolicy.
+        var misfiredIds = misfiredJobs.Select(j => j.Id).ToHashSet();
         var executions = new List<JobExecution>();
 
         // Process regular due jobs first
@@ -141,6 +145,9 @@ public sealed class JobSchedulerService
         {
             if (cancellationToken.IsCancellationRequested)
                 break;
+
+            if (misfiredIds.Contains(job.Id))
+                continue;
 
             try
             {
@@ -217,15 +224,6 @@ public sealed class JobSchedulerService
 
                     case MisfirePolicy.SkipToNext:
                         SchedulerLog.JobMisfiredSkipToNext(_logger, job.Id, job.Name);
-                        // Update next execution time to the next scheduled time from the original NextExecutionAt
-                        if (job.NextExecutionAt.HasValue)
-                        {
-                            job.NextExecutionAt = string.IsNullOrWhiteSpace(job.TimeZoneId)
-                                ? _cronService.GetNextExecutionTime(job.CronExpression, job.NextExecutionAt.Value)
-                                : _cronService.GetNextExecutionTimeInZone(job.CronExpression, job.TimeZoneId, job.NextExecutionAt.Value);
-                            _jobRepository.Update(job);
-                            await _jobRepository.SaveChangesAsync();
-                        }
                         break;
 
                     case MisfirePolicy.FireAll:
@@ -235,6 +233,14 @@ public sealed class JobSchedulerService
                         executions.Add(fireAllExecution);
                         break;
                 }
+
+                // Move the job past its missed slot, otherwise it stays misfired and is handled again on the next tick.
+                // The next occurrence is computed from now so that SkipToNext skips every missed occurrence.
+                job.NextExecutionAt = string.IsNullOrWhiteSpace(job.TimeZoneId)
+                    ? _cronService.GetNextExecutionTime(job.CronExpression, DateTime.UtcNow)
+                    : _cronService.GetNextExecutionTimeInZone(job.CronExpression, job.TimeZoneId, DateTime.UtcNow);
+                _jobRepository.Update(job);
+                await _jobRepository.SaveChangesAsync();
             }
             catch (ConcurrencyException ex)
             {

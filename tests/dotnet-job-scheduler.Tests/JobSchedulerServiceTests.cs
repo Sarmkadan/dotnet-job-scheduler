@@ -25,6 +25,7 @@ public sealed class JobSchedulerServiceTests
         Mock.Of<IJobRepository>(), Mock.Of<IExecutionRepository>());
     private readonly Mock<ConcurrencyManager> _concurrencyManagerMock = new(
         Mock.Of<IExecutionRepository>());
+    private static readonly CronExpressionService RealCronService = new();
 
     private JobSchedulerService CreateService() => new(
         _jobRepoMock.Object,
@@ -508,6 +509,105 @@ public sealed class JobSchedulerServiceTests
         _executorServiceMock.Verify(e => e.ExecuteJobAsync(It.IsAny<Job>(), It.IsAny<CancellationToken>()),
             Times.Never);
     }
+
+    /// <summary>
+    /// Verifies that a job 10 minutes past due with <see cref="MisfirePolicy.SkipToNext"/> is not executed and
+    /// that its next execution time moves into the future.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task ExecuteDueJobsAsync_MisfiredSkipToNext_DoesNotExecuteAndAdvancesNextExecution()
+    {
+        // Arrange
+        var job = CreateValidJob();
+        job.MisfirePolicy = MisfirePolicy.SkipToNext;
+        job.NextExecutionAt = DateTime.UtcNow.AddMinutes(-10);
+        SetupDueAndMisfired(job);
+        UseRealNextExecutionTimes();
+
+        var service = CreateService();
+
+        // Act
+        var executions = await service.ExecuteDueJobsAsync();
+
+        // Assert
+        executions.Should().BeEmpty();
+        _executorServiceMock.Verify(e => e.ExecuteJobAsync(It.IsAny<Job>(), It.IsAny<CancellationToken>()), Times.Never);
+        job.NextExecutionAt.Should().BeAfter(DateTime.UtcNow);
+    }
+
+    /// <summary>
+    /// Verifies that a job 10 minutes past due with <see cref="MisfirePolicy.FireOnceNow"/> is executed exactly once
+    /// and that its next execution time moves into the future.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task ExecuteDueJobsAsync_MisfiredFireOnceNow_ExecutesOnceAndAdvancesNextExecution()
+    {
+        // Arrange
+        var job = CreateValidJob();
+        job.MisfirePolicy = MisfirePolicy.FireOnceNow;
+        job.NextExecutionAt = DateTime.UtcNow.AddMinutes(-10);
+        SetupDueAndMisfired(job);
+        UseRealNextExecutionTimes();
+        _executorServiceMock.Setup(e => e.ExecuteJobAsync(job, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new JobExecution { Id = Guid.NewGuid(), JobId = job.Id, Status = ExecutionStatus.Success });
+
+        var service = CreateService();
+
+        // Act
+        var executions = await service.ExecuteDueJobsAsync();
+
+        // Assert
+        executions.Should().HaveCount(1);
+        _executorServiceMock.Verify(e => e.ExecuteJobAsync(job, It.IsAny<CancellationToken>()), Times.Once);
+        job.NextExecutionAt.Should().BeAfter(DateTime.UtcNow);
+    }
+
+    /// <summary>
+    /// Verifies that a job that became due 5 seconds ago (within the misfire grace period) is executed exactly once.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task ExecuteDueJobsAsync_JobDueFiveSecondsAgo_ExecutesExactlyOnce()
+    {
+        // Arrange
+        var job = CreateValidJob();
+        job.NextExecutionAt = DateTime.UtcNow.AddSeconds(-5);
+        _jobRepoMock.Setup(r => r.GetScheduledJobsForExecutionAsync()).ReturnsAsync(new List<Job> { job });
+        _jobRepoMock.Setup(r => r.GetMisfiredJobsAsync()).ReturnsAsync(new List<Job>());
+        _concurrencyManagerMock.Setup(c => c.CanExecuteAsync(job)).ReturnsAsync(true);
+        UseRealNextExecutionTimes();
+        _executorServiceMock.Setup(e => e.ExecuteJobAsync(job, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new JobExecution { Id = Guid.NewGuid(), JobId = job.Id, Status = ExecutionStatus.Success });
+
+        var service = CreateService();
+
+        // Act
+        var executions = await service.ExecuteDueJobsAsync();
+
+        // Assert
+        executions.Should().HaveCount(1);
+        _executorServiceMock.Verify(e => e.ExecuteJobAsync(job, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    /// <summary>
+    /// Mirrors the repository: a misfired job is returned by both the due query and the misfired query.
+    /// </summary>
+    /// <param name="job">The job to return from both queries.</param>
+    private void SetupDueAndMisfired(Job job)
+    {
+        _jobRepoMock.Setup(r => r.GetScheduledJobsForExecutionAsync()).ReturnsAsync(new List<Job> { job });
+        _jobRepoMock.Setup(r => r.GetMisfiredJobsAsync()).ReturnsAsync(new List<Job> { job });
+        _concurrencyManagerMock.Setup(c => c.CanExecuteAsync(job)).ReturnsAsync(true);
+    }
+
+    /// <summary>
+    /// Makes the cron service mock compute real next occurrences so that assertions on NextExecutionAt test actual cron arithmetic.
+    /// </summary>
+    private void UseRealNextExecutionTimes() =>
+        _cronServiceMock.Setup(c => c.GetNextExecutionTime(It.IsAny<string>(), It.IsAny<DateTime?>()))
+            .Returns<string, DateTime?>((cron, baseTime) => RealCronService.GetNextExecutionTime(cron, baseTime));
 
     /// <summary>
     /// Verifies that <see cref="JobSchedulerService.GetJobDetailsAsync(Guid)"/> returns a job with its execution history.
