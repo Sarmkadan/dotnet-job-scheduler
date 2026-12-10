@@ -81,7 +81,6 @@ public sealed class Program
 
                 services.AddHostedService<SchedulerHostedService>();
             });
-
 }
 
 /// <summary>
@@ -114,7 +113,7 @@ public sealed class SchedulerHostedService : BackgroundService
     {
         SchedulerLog.SchedulerStarted(_logger);
 
-        // WHY: the loop can end two ways on shutdown: the cancelled Task.Delay throws, or the
+        // WHY: the loop can end two ways on shutdown: the canceled Task.Delay throws, or the
         // stop is requested before the first tick and the while condition exits quietly.
         // Both must log the stop, so the stop is logged after the loop rather than only in the catch.
         var loopFailed = false;
@@ -144,7 +143,7 @@ public sealed class SchedulerHostedService : BackgroundService
         }
         catch (OperationCanceledException)
         {
-            // Cancelled during a tick or during the delay; handled by the shutdown path below.
+            // Canceled during a tick or during the delay; handled by the shutdown path below.
         }
         catch (Exception ex)
         {
@@ -183,7 +182,7 @@ public sealed class SchedulerHostedService : BackgroundService
         }
         catch (OperationCanceledException)
         {
-            // This means we're being cancelled before the timeout
+            // This means we're being canceled before the timeout
             SchedulerLog.GracefulShutdownCancelled(_logger);
         }
         catch (Exception ex)
