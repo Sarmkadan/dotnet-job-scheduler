@@ -216,12 +216,11 @@ public class JobExecutorService
 
                     SchedulerLog.ExecutionCancelled(_logger, ex, job.Id, execution.Id, stopwatch.ElapsedMilliseconds, attemptNumber);
 
+                    // Check if cancellation should be retried based on policy
+                    willRetry = retryPolicy.RetryOnCancellation && attemptNumber <= retryPolicy.MaxRetries;
+
                     if (shouldPublishEvents)
                     {
-                        // Check if cancellation should be retried based on policy
-                        bool shouldRetry = retryPolicy.RetryOnCancellation && attemptNumber <= retryPolicy.MaxRetries;
-                        willRetry = shouldRetry;
-
                         await _eventPublisher!.PublishAsync(new JobExecutionFailedEvent
                         {
                             JobId = job.Id,
@@ -245,11 +244,11 @@ public class JobExecutorService
 
                     SchedulerLog.ExecutionTimedOut(_logger, ex, job.Id, execution.Id, stopwatch.ElapsedMilliseconds, attemptNumber);
 
+                    var timeoutRetryable = retryPolicy.RetryOnTimeout;
+                    willRetry = timeoutRetryable && attemptNumber <= retryPolicy.MaxRetries;
+
                     if (shouldPublishEvents)
                     {
-                        var timeoutRetryable = retryPolicy.RetryOnTimeout;
-                        willRetry = timeoutRetryable && attemptNumber <= retryPolicy.MaxRetries;
-
                         await _eventPublisher!.PublishAsync(new JobExecutionTimedOutEvent
                         {
                             JobId = job.Id,
@@ -283,12 +282,12 @@ public class JobExecutorService
 
                     SchedulerLog.ExecutionFailed(_logger, ex, job.Id, execution.Id, stopwatch.ElapsedMilliseconds, attemptNumber, ex.Message);
 
+                    // Determine if this exception type should be retried
+                    bool shouldRetry = retryPolicy.ShouldRetryOnException(ex.GetType().FullName ?? ex.GetType().Name);
+                    willRetry = shouldRetry && attemptNumber <= retryPolicy.MaxRetries;
+
                     if (shouldPublishEvents)
                     {
-                        // Determine if this exception type should be retried
-                        bool shouldRetry = retryPolicy.ShouldRetryOnException(ex.GetType().FullName ?? ex.GetType().Name);
-                        willRetry = shouldRetry && attemptNumber <= retryPolicy.MaxRetries;
-
                         await _eventPublisher!.PublishAsync(new JobExecutionFailedEvent
                         {
                             JobId = job.Id,
@@ -315,8 +314,9 @@ public class JobExecutorService
                 await _executionRepository.SaveChangesAsync();
             }
 
-            // If execution failed and we should retry, wait for the backoff period
-            if (finalExecution?.Status == ExecutionStatus.Failed && willRetry && attemptNumber <= retryPolicy.MaxRetries)
+            // If execution failed or timed out and we should retry, wait for the backoff period
+            if ((finalExecution?.Status == ExecutionStatus.Failed || finalExecution?.Status == ExecutionStatus.TimedOut)
+                && willRetry && attemptNumber <= retryPolicy.MaxRetries)
             {
                 int backoffSeconds = retryPolicy.CalculateBackoffDelay(attemptNumber);
                 SchedulerLog.ExecutionRetryScheduled(_logger, job.Id, backoffSeconds, attemptNumber, retryPolicy.MaxRetries);

@@ -315,7 +315,7 @@ public sealed class JobExecutorServiceTests
             Name = "long-running-job",
             CronExpression = "0 9 * * *",
             HandlerType = typeof(LongRunningJobHandler).AssemblyQualifiedName!,
-            MaxRetries = 3,
+            MaxRetries = 0, // Single attempt: this test checks the timeout message, not retries
             ExecutionTimeoutSeconds = 1, // Very short timeout that will be exceeded
             MaxConcurrentExecutions = 1,
             Status = JobStatus.Scheduled
@@ -361,5 +361,127 @@ public sealed class JobExecutorServiceTests
         var execution = await service.ExecuteJobAsync(job);
 
         execution.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task ExecuteJobAsync_WithoutEventPublisher_RetriesFailedHandlerUntilSuccess()
+    {
+        // Arrange - the service has no IEventPublisher, so retry decisions must not depend on one
+        var job = CreateValidJob();
+        job.MaxRetries = 2;
+        job.RetryBackoffSeconds = 0;
+        _concurrencyManagerMock.Setup(c => c.EnsureCanExecuteAsync(job))
+            .Returns(Task.CompletedTask);
+
+        var handler = new ScriptedJobHandler(
+            failuresBeforeSuccess: 2,
+            failure: _ => throw new InvalidOperationException("transient failure"));
+
+        var service = CreateService();
+
+        // Act
+        var execution = await service.ExecuteJobAsync(job, handler, "test-executor");
+
+        // Assert
+        handler.Calls.Should().Be(3);
+        execution.Status.Should().Be(ExecutionStatus.Success);
+        execution.AttemptNumber.Should().Be(3);
+        _executionRepoMock.Verify(r => r.AddAsync(It.IsAny<JobExecution>()), Times.Exactly(3));
+        _concurrencyManagerMock.Verify(c => c.DecrementConcurrencyCount(job.Id), Times.Exactly(3));
+    }
+
+    [Fact]
+    public async Task ExecuteJobAsync_TimeoutWithRetryOnTimeout_RetriesAndSucceeds()
+    {
+        // Arrange - first attempt hangs past the timeout, second attempt succeeds
+        var job = CreateValidJob();
+        job.ExecutionTimeoutSeconds = 1;
+        job.RetryPolicy = new RetryPolicy
+        {
+            JobId = job.Id,
+            MaxRetries = 1,
+            InitialBackoffSeconds = 0,
+            MaxBackoffSeconds = 0,
+            RetryOnTimeout = true
+        };
+        _concurrencyManagerMock.Setup(c => c.EnsureCanExecuteAsync(job))
+            .Returns(Task.CompletedTask);
+
+        var handler = new ScriptedJobHandler(
+            failuresBeforeSuccess: 1,
+            failure: ct => Task.Delay(Timeout.Infinite, ct));
+
+        var service = CreateService();
+
+        // Act
+        var execution = await service.ExecuteJobAsync(job, handler, "test-executor");
+
+        // Assert
+        handler.Calls.Should().Be(2);
+        execution.Status.Should().Be(ExecutionStatus.Success);
+        execution.AttemptNumber.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task ExecuteJobAsync_TimeoutWithoutRetryOnTimeout_DoesNotRetry()
+    {
+        // Arrange - the timeout is not retryable, so the handler must run exactly once
+        var job = CreateValidJob();
+        job.ExecutionTimeoutSeconds = 1;
+        job.RetryPolicy = new RetryPolicy
+        {
+            JobId = job.Id,
+            MaxRetries = 1,
+            InitialBackoffSeconds = 0,
+            MaxBackoffSeconds = 0,
+            RetryOnTimeout = false
+        };
+        _concurrencyManagerMock.Setup(c => c.EnsureCanExecuteAsync(job))
+            .Returns(Task.CompletedTask);
+
+        var handler = new ScriptedJobHandler(
+            failuresBeforeSuccess: 1,
+            failure: ct => Task.Delay(Timeout.Infinite, ct));
+
+        var service = CreateService();
+
+        // Act
+        var execution = await service.ExecuteJobAsync(job, handler, "test-executor");
+
+        // Assert
+        handler.Calls.Should().Be(1);
+        execution.Status.Should().Be(ExecutionStatus.TimedOut);
+        execution.AttemptNumber.Should().Be(1);
+    }
+
+    /// <summary>
+    /// Handler that fails in the scripted way for its first <c>failuresBeforeSuccess</c> calls
+    /// and succeeds afterwards. Used to drive the retry loop deterministically.
+    /// </summary>
+    private sealed class ScriptedJobHandler : IJobHandler
+    {
+        private readonly int _failuresBeforeSuccess;
+        private readonly Func<CancellationToken, Task> _failure;
+        private int _calls;
+
+        public ScriptedJobHandler(int failuresBeforeSuccess, Func<CancellationToken, Task> failure)
+        {
+            _failuresBeforeSuccess = failuresBeforeSuccess;
+            _failure = failure;
+        }
+
+        /// <summary>Number of times the handler has been invoked.</summary>
+        public int Calls => _calls;
+
+        public async Task<string> ExecuteAsync(Job job, CancellationToken cancellationToken)
+        {
+            var call = Interlocked.Increment(ref _calls);
+            if (call <= _failuresBeforeSuccess)
+            {
+                await _failure(cancellationToken);
+            }
+
+            return $"Job {job.Name} succeeded on call {call}";
+        }
     }
 }
