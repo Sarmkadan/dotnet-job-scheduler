@@ -141,6 +141,7 @@ protected override void OnModelCreating(ModelBuilder modelBuilder)
             entity.HasIndex(e => e.LockName).IsUnique();
             entity.Property(e => e.LockName).HasMaxLength(128).IsRequired();
             entity.Property(e => e.LeaderInstanceId).HasMaxLength(256).IsRequired();
+            entity.Property(e => e.Version).IsConcurrencyToken();
         });
 
         // Configure JobPipeline entity
@@ -165,6 +166,7 @@ protected override void OnModelCreating(ModelBuilder modelBuilder)
             entity.HasKey(e => e.Id);
             entity.HasIndex(e => e.JobId).IsUnique();
             entity.Property(e => e.HolderInstanceId).HasMaxLength(256).IsRequired();
+            entity.Property(e => e.Version).IsConcurrencyToken();
         });
 
         // Configure relationships

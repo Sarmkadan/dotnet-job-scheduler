@@ -27,6 +27,12 @@ public sealed class DistributedJobLock
     /// <summary>Gets or sets the UTC timestamp after which the lock expires automatically.</summary>
     public DateTime ExpiresAt { get; set; }
 
+    /// <summary>
+    /// Gets or sets the optimistic-concurrency token. Regenerated on every write so that a writer
+    /// holding a stale copy fails with <c>DbUpdateConcurrencyException</c> instead of overwriting the lock.
+    /// </summary>
+    public Guid Version { get; set; } = Guid.NewGuid();
+
     /// <summary>Returns true when the lock has passed its expiry time.</summary>
     public bool IsExpired(DateTime? utcNow = null) => (utcNow ?? DateTime.UtcNow) >= ExpiresAt;
 

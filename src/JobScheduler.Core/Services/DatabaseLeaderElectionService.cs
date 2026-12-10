@@ -100,6 +100,7 @@ public sealed class DatabaseLeaderElectionService : ILeaderElectionService
             if (lockRow.LeaderInstanceId == _instanceId)
             {
                 lockRow.LeaseExpiresAt = leaseExpiry;
+                lockRow.Version = Guid.NewGuid();
                 await _context.SaveChangesAsync(cancellationToken);
                 _isLeader = true;
                 return true;
@@ -113,16 +114,27 @@ public sealed class DatabaseLeaderElectionService : ILeaderElectionService
             }
 
             // Lease has expired — take over.
+            var previousLeader = lockRow.LeaderInstanceId;
             lockRow.LeaderInstanceId = _instanceId;
             lockRow.LeaseExpiresAt = leaseExpiry;
             lockRow.AcquiredAt = now;
+            lockRow.Version = Guid.NewGuid();
             await _context.SaveChangesAsync(cancellationToken);
             _isLeader = true;
             _logger?.LogInformation(
                 "Leader election: instance '{InstanceId}' took over expired lease from '{PrevLeader}'",
                 _instanceId,
-                lockRow.LeaderInstanceId);
+                previousLeader);
             return true;
+        }
+        catch (DbUpdateConcurrencyException ex)
+        {
+            // Another node renewed or took over the lease after we read it; we are not the leader.
+            _isLeader = false;
+            _logger?.LogDebug(ex,
+                "Leader election: lease changed concurrently; instance '{InstanceId}' did not acquire leadership",
+                _instanceId);
+            return false;
         }
         catch (Exception ex)
         {
@@ -208,4 +220,10 @@ public sealed class SchedulerLeaderLock
     /// Gets or sets the date and time when the lock was acquired.
     /// </summary>
     public DateTime AcquiredAt { get; set; }
+
+    /// <summary>
+    /// Gets or sets the optimistic-concurrency token. Regenerated on every write so that a node
+    /// holding a stale copy fails with <c>DbUpdateConcurrencyException</c> instead of overwriting the lease.
+    /// </summary>
+    public Guid Version { get; set; } = Guid.NewGuid();
 }

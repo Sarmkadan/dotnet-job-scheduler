@@ -3,6 +3,7 @@
 using FluentAssertions;
 using JobScheduler.Core.Data;
 using JobScheduler.Core.Services;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
 
@@ -493,5 +494,70 @@ public sealed class DistributedJobLockServiceTests
         var ex = await Assert.ThrowsAsync<ArgumentException>(
             () => service.RenewLockAsync(Guid.NewGuid(), "node-1", TimeSpan.Zero));
         ex.ParamName.Should().Be("lockDuration");
+    }
+
+    /// <summary>
+    /// Builds context options bound to an already-open SQLite in-memory connection, so several
+    /// contexts can read and write the same rows and exercise real concurrency-token checks.
+    /// </summary>
+    /// <param name="connection">An open SQLite connection that outlives the contexts.</param>
+    /// <returns>Options for creating contexts that share the database behind <paramref name="connection"/>.</returns>
+    private static DbContextOptions<JobSchedulerContext> CreateSharedSqliteOptions(SqliteConnection connection)
+    {
+        var options = new DbContextOptionsBuilder<JobSchedulerContext>()
+            .UseSqlite(connection)
+            .Options;
+
+        using var schema = new JobSchedulerContext(options);
+        schema.Database.EnsureCreated();
+        return options;
+    }
+
+    /// <summary>
+    /// Tests that when two nodes both read the same expired lock and both attempt takeover, only the first
+    /// save succeeds; the second fails the concurrency check and returns false.
+    /// </summary>
+    /// <returns>A task that completes when the test is finished.</returns>
+    [Fact]
+    public async Task TryAcquireLockAsync_BothNodesTakeOverSameExpiredLock_ExactlyOneSucceeds()
+    {
+        // Arrange
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        var options = CreateSharedSqliteOptions(connection);
+        var jobId = Guid.NewGuid();
+
+        await using (var seed = new JobSchedulerContext(options))
+        {
+            seed.DistributedJobLocks.Add(new DistributedJobLock
+            {
+                JobId = jobId,
+                HolderInstanceId = "node-0",
+                AcquiredAt = DateTime.UtcNow.AddMinutes(-10),
+                ExpiresAt = DateTime.UtcNow.AddMinutes(-5)
+            });
+            await seed.SaveChangesAsync();
+        }
+
+        await using var ctx1 = new JobSchedulerContext(options);
+        await using var ctx2 = new JobSchedulerContext(options);
+
+        // Both nodes read the expired row before either one attempts the takeover
+        await ctx1.DistributedJobLocks.ToListAsync();
+        await ctx2.DistributedJobLocks.ToListAsync();
+
+        var service1 = new DistributedJobLockService(ctx1);
+        var service2 = new DistributedJobLockService(ctx2);
+
+        // Act
+        var node1Acquired = await service1.TryAcquireLockAsync(jobId, "node-1", TimeSpan.FromMinutes(5));
+        var node2Acquired = await service2.TryAcquireLockAsync(jobId, "node-2", TimeSpan.FromMinutes(5));
+
+        // Assert
+        new[] { node1Acquired, node2Acquired }.Count(acquired => acquired).Should().Be(1);
+
+        await using var verify = new JobSchedulerContext(options);
+        var stored = await verify.DistributedJobLocks.SingleAsync(l => l.JobId == jobId);
+        stored.HolderInstanceId.Should().Be(node1Acquired ? "node-1" : "node-2");
     }
 }

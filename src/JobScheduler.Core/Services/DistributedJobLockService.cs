@@ -77,6 +77,7 @@ public sealed class DistributedJobLockService : IDistributedJobLockService
             if (existing.HolderInstanceId == holderInstanceId)
             {
                 existing.ExpiresAt = expiry;
+                existing.Version = Guid.NewGuid();
                 await _context.SaveChangesAsync(cancellationToken);
                 return true;
             }
@@ -87,6 +88,7 @@ public sealed class DistributedJobLockService : IDistributedJobLockService
                 existing.HolderInstanceId = holderInstanceId;
                 existing.AcquiredAt = now;
                 existing.ExpiresAt = expiry;
+                existing.Version = Guid.NewGuid();
                 await _context.SaveChangesAsync(cancellationToken);
                 _logger?.LogInformation(
                     "Distributed lock for job {JobId} taken over by instance '{NewHolder}' (previous lock expired)",
@@ -97,6 +99,14 @@ public sealed class DistributedJobLockService : IDistributedJobLockService
             _logger?.LogDebug(
                 "Distributed lock for job {JobId} is held by '{HolderInstanceId}' until {Expiry}; acquisition denied",
                 jobId, existing.HolderInstanceId, existing.ExpiresAt);
+            return false;
+        }
+        catch (DbUpdateConcurrencyException ex)
+        {
+            // Another instance wrote the row after we read it (e.g. both saw the same expired lock)
+            _logger?.LogDebug(ex,
+                "Distributed lock for job {JobId} changed concurrently; acquisition by instance '{InstanceId}' lost the race",
+                jobId, holderInstanceId);
             return false;
         }
         catch (DbUpdateException ex)
@@ -185,6 +195,7 @@ public sealed class DistributedJobLockService : IDistributedJobLockService
             return false;
 
         existing.ExpiresAt = DateTime.UtcNow.Add(lockDuration);
+        existing.Version = Guid.NewGuid();
         await _context.SaveChangesAsync(cancellationToken);
 
         _logger?.LogDebug("Distributed lock for job {JobId} renewed by instance '{InstanceId}'", jobId, holderInstanceId);

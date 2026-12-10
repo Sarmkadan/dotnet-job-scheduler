@@ -3,6 +3,7 @@
 using FluentAssertions;
 using JobScheduler.Core.Data;
 using JobScheduler.Core.Services;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Moq;
@@ -436,5 +437,71 @@ public sealed class DatabaseLeaderElectionServiceTests : IAsyncLifetime
         var node1SecondAttempt = await service1.TryAcquireLeadershipAsync();
         node1SecondAttempt.Should().BeFalse();
         service1.IsLeader.Should().BeFalse();
+    }
+
+    /// <summary>
+    /// Builds context options bound to an already-open SQLite in-memory connection, so several
+    /// contexts can read and write the same rows and exercise real concurrency-token checks.
+    /// </summary>
+    /// <param name="connection">An open SQLite connection that outlives the contexts.</param>
+    /// <returns>Options for creating contexts that share the database behind <paramref name="connection"/>.</returns>
+    private static DbContextOptions<JobSchedulerContext> CreateSharedSqliteOptions(SqliteConnection connection)
+    {
+        var options = new DbContextOptionsBuilder<JobSchedulerContext>()
+            .UseSqlite(connection)
+            .Options;
+
+        using var schema = new JobSchedulerContext(options);
+        schema.Database.EnsureCreated();
+        return options;
+    }
+
+    /// <summary>
+    /// Tests that when two nodes both read the same expired lease and both attempt takeover, only the first
+    /// save succeeds; the second fails the concurrency check and does not become leader.
+    /// </summary>
+    /// <returns>A task that completes when the test is finished.</returns>
+    [Fact]
+    public async Task TryAcquireLeadershipAsync_BothNodesTakeOverSameExpiredLease_ExactlyOneBecomesLeader()
+    {
+        // Arrange
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        var options = CreateSharedSqliteOptions(connection);
+
+        await using (var seed = new JobSchedulerContext(options))
+        {
+            seed.SchedulerLeaderLocks.Add(new SchedulerLeaderLock
+            {
+                LockName = SchedulerLeaderLock.DefaultLockName,
+                LeaderInstanceId = "node-0",
+                AcquiredAt = DateTime.UtcNow.AddMinutes(-10),
+                LeaseExpiresAt = DateTime.UtcNow.AddMinutes(-5)
+            });
+            await seed.SaveChangesAsync();
+        }
+
+        await using var ctx1 = new JobSchedulerContext(options);
+        await using var ctx2 = new JobSchedulerContext(options);
+
+        // Both nodes read the expired lease before either one attempts the takeover
+        await ctx1.SchedulerLeaderLocks.ToListAsync();
+        await ctx2.SchedulerLeaderLocks.ToListAsync();
+
+        var service1 = new DatabaseLeaderElectionService(ctx1, "node-1", leaseDurationSeconds: 30);
+        var service2 = new DatabaseLeaderElectionService(ctx2, "node-2", leaseDurationSeconds: 30);
+
+        // Act
+        var node1Acquired = await service1.TryAcquireLeadershipAsync();
+        var node2Acquired = await service2.TryAcquireLeadershipAsync();
+
+        // Assert
+        new[] { node1Acquired, node2Acquired }.Count(acquired => acquired).Should().Be(1);
+        service1.IsLeader.Should().Be(node1Acquired);
+        service2.IsLeader.Should().Be(node2Acquired);
+
+        await using var verify = new JobSchedulerContext(options);
+        var stored = await verify.SchedulerLeaderLocks.SingleAsync();
+        stored.LeaderInstanceId.Should().Be(node1Acquired ? "node-1" : "node-2");
     }
 }
