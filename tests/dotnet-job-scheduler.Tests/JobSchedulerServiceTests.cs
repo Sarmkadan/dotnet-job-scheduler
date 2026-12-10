@@ -451,6 +451,83 @@ public sealed class JobSchedulerServiceTests
     }
 
     /// <summary>
+    /// Verifies that <see cref="JobSchedulerService.UpdateJobScheduleAsync(Guid, string)"/> correctly calculates
+    /// the next execution time in the job's timezone when TimeZoneId is set.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task UpdateJobScheduleAsync_WithTimeZone_CalculatesNextExecutionInTimeZone()
+    {
+        // Arrange
+        var jobId = Guid.NewGuid();
+        var job = CreateValidJob();
+        job.Id = jobId;
+        job.TimeZoneId = "Europe/Berlin";
+        const string newCron = "0 9 * * *";
+        var expectedNextRun = DateTime.UtcNow.AddHours(3); // 09:00 Berlin = 07:00 or 08:00 UTC depending on DST
+
+        _jobRepoMock.Setup(r => r.GetByIdAsync(jobId)).ReturnsAsync(job);
+        _cronServiceMock.Setup(c => c.IsValidCronExpression(newCron)).Returns(true);
+        _cronServiceMock.Setup(c => c.GetNextExecutionTimeInZone(newCron, job.TimeZoneId, It.IsAny<DateTime?>()))
+            .Returns(expectedNextRun);
+        _jobRepoMock.Setup(r => r.AddScheduleHistoryAsync(It.IsAny<JobScheduleHistory>()))
+            .Returns(Task.CompletedTask);
+
+        var service = CreateService();
+
+        // Act
+        await service.UpdateJobScheduleAsync(jobId, newCron);
+
+        // Assert
+        job.NextExecutionAt.Should().Be(expectedNextRun);
+        _cronServiceMock.Verify(c => c.GetNextExecutionTimeInZone(
+            newCron, job.TimeZoneId, It.IsAny<DateTime?>()), Times.Once);
+        _cronServiceMock.Verify(c => c.GetNextExecutionTime(newCron, It.IsAny<DateTime?>()), Times.Never);
+        _jobRepoMock.Verify(r => r.AddScheduleHistoryAsync(It.IsAny<JobScheduleHistory>()), Times.Once);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="JobSchedulerService.UpdateJobScheduleAsync(Guid, string)"/> persists a
+    /// <see cref="JobScheduleHistory"/> record with the old and new cron expressions.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task UpdateJobScheduleAsync_PersistsScheduleHistory()
+    {
+        // Arrange
+        var jobId = Guid.NewGuid();
+        var job = CreateValidJob();
+        job.Id = jobId;
+        const string oldCron = "0 9 * * *";
+        const string newCron = "0 12 * * *";
+        job.CronExpression = oldCron;
+
+        _jobRepoMock.Setup(r => r.GetByIdAsync(jobId)).ReturnsAsync(job);
+        _cronServiceMock.Setup(c => c.IsValidCronExpression(newCron)).Returns(true);
+        _cronServiceMock.Setup(c => c.GetNextExecutionTime(newCron))
+            .Returns(DateTime.UtcNow.AddHours(2));
+
+        JobScheduleHistory? capturedHistory = null;
+        _jobRepoMock.Setup(r => r.AddScheduleHistoryAsync(It.IsAny<JobScheduleHistory>()))
+            .Callback<JobScheduleHistory>(h => capturedHistory = h)
+            .Returns(Task.CompletedTask);
+
+        var service = CreateService();
+
+        // Act
+        await service.UpdateJobScheduleAsync(jobId, newCron, "test-user");
+
+        // Assert
+        capturedHistory.Should().NotBeNull();
+        capturedHistory!.JobId.Should().Be(jobId);
+        capturedHistory.PropertyName.Should().Be("CronExpression");
+        capturedHistory.OldValue.Should().Be(oldCron);
+        capturedHistory.NewValue.Should().Be(newCron);
+        capturedHistory.ChangedBy.Should().Be("test-user");
+        capturedHistory.ChangeReason.Should().Be("Cron schedule modified");
+    }
+
+    /// <summary>
     /// Verifies that <see cref="JobSchedulerService.ExecuteDueJobsAsync()"/> successfully executes due jobs.
     /// </summary>
     /// <returns>A task representing the asynchronous operation.</returns>

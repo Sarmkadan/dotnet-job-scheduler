@@ -162,6 +162,16 @@ public sealed class JobRepository : Repository<Job>, IJobRepository
             .OrderBy(j => j.LastExecutedAt)
             .ToListAsync();
     }
+
+    /// <summary>
+    /// Adds a schedule history entry to the repository.
+    /// </summary>
+    /// <param name="history">The schedule history entry to add.</param>
+    public async Task AddScheduleHistoryAsync(JobScheduleHistory history)
+    {
+        ArgumentNullException.ThrowIfNull(history);
+        await _context.JobScheduleHistories.AddAsync(history);
+    }
 }
 
 /// <summary>

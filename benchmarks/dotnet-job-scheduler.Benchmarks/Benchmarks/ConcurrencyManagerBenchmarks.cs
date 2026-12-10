@@ -305,4 +305,9 @@ public Task<IEnumerable<Job>> GetMisfiredJobsAsync()
         .ToList();
     return Task.FromResult<IEnumerable<Job>>(misfiredJobs);
 }
+
+public Task AddScheduleHistoryAsync(JobScheduleHistory history)
+{
+    return Task.CompletedTask;
+}
 }

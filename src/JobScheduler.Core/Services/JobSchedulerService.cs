@@ -316,19 +316,33 @@ public sealed class JobSchedulerService
 
         var oldCron = job.CronExpression;
         job.CronExpression = newCronExpression;
-        job.NextExecutionAt = _cronService.GetNextExecutionTime(newCronExpression);
+        job.NextExecutionAt = ComputeNextExecution(job, DateTime.UtcNow);
         job.MarkAsUpdated(changedBy);
 
         _jobRepository.Update(job);
-        await _jobRepository.SaveChangesAsync();
 
-        // Record the change
+        // Persist schedule history
         var history = JobScheduleHistory.CreateCronChange(jobId, oldCron, newCronExpression, changedBy);
-        // Note: Add to context and save if using history tracking
+        await _jobRepository.AddScheduleHistoryAsync(history);
+
+        await _jobRepository.SaveChangesAsync();
 
         SchedulerLog.JobScheduleUpdated(_logger, jobId, oldCron, newCronExpression);
 
         return job;
+    }
+
+    /// <summary>
+    /// Computes the next execution time for a job, respecting its timezone if configured.
+    /// </summary>
+    /// <param name="job">The job to compute the next execution for.</param>
+    /// <param name="fromUtc">Optional reference time in UTC. Defaults to <see cref="DateTime.UtcNow"/>.</param>
+    /// <returns>The next execution time in UTC.</returns>
+    private DateTime ComputeNextExecution(Job job, DateTime? fromUtc = null)
+    {
+        return string.IsNullOrWhiteSpace(job.TimeZoneId)
+            ? _cronService.GetNextExecutionTime(job.CronExpression, fromUtc)
+            : _cronService.GetNextExecutionTimeInZone(job.CronExpression, job.TimeZoneId, fromUtc);
     }
 
     /// <summary>

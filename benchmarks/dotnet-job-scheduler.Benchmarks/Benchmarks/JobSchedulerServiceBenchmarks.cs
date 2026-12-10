@@ -382,6 +382,11 @@ public Task<IEnumerable<Job>> GetMisfiredJobsAsync()
         return Task.FromResult<IEnumerable<Job>>(jobs);
     }
 
+    public Task AddScheduleHistoryAsync(JobScheduleHistory history)
+    {
+        return Task.CompletedTask;
+    }
+
     public Task<JobQueryResult> QueryAsync(JobQuery query)
     {
         var results = _jobs.AsEnumerable();

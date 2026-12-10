@@ -76,4 +76,10 @@ public interface IJobRepository : IRepository<Job>
     /// <param name="minutesThreshold">The time threshold in minutes.</param>
     /// <returns>A collection of jobs without recent execution.</returns>
     Task<IEnumerable<Job>> GetJobsWithoutRecentExecutionAsync(int minutesThreshold);
+
+    /// <summary>
+    /// Adds a schedule history entry to the repository.
+    /// </summary>
+    /// <param name="history">The schedule history entry to add.</param>
+    Task AddScheduleHistoryAsync(JobScheduleHistory history);
 }
