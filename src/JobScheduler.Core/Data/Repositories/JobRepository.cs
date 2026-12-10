@@ -8,9 +8,9 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
-using Microsoft.EntityFrameworkCore;
 using JobScheduler.Core.Constants;
 using JobScheduler.Core.Domain.Entities;
+using Microsoft.EntityFrameworkCore;
 
 namespace JobScheduler.Core.Data.Repositories;
 
@@ -34,9 +34,10 @@ public sealed class JobRepository : Repository<Job>, IJobRepository
     /// </summary>
     /// <param name="name">The name of the job to retrieve.</param>
     /// <returns>The job with the specified name, or null if not found.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="name"/> is null.</exception>
     public async Task<Job?> GetByNameAsync(string name)
     {
-        ArgumentException.ThrowIfNullOrEmpty(name);
+        ArgumentNullException.ThrowIfNull(name);
         return await _dbSet
             .FirstOrDefaultAsync(j => j.Name == name);
     }
