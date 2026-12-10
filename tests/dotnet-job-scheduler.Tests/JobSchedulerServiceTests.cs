@@ -2,10 +2,12 @@
 
 using FluentAssertions;
 using JobScheduler.Core.Constants;
+using JobScheduler.Core.Data;
 using JobScheduler.Core.Data.Repositories;
 using JobScheduler.Core.Domain.Entities;
 using JobScheduler.Core.Exceptions;
 using JobScheduler.Core.Services;
+using Microsoft.EntityFrameworkCore;
 using Moq;
 using Xunit;
 
@@ -689,17 +691,165 @@ public sealed class JobSchedulerServiceTests
             Id = Guid.NewGuid(),
             JobId = job.Id,
             AttemptNumber = 2,
-            Status = ExecutionStatus.Running
+            Status = ExecutionStatus.Success
         };
-        _retryServiceMock.Setup(r => r.CreateRetryExecution(job, failedExecution))
-            .Returns(retryExecution);
+        _concurrencyManagerMock.Setup(c => c.CanExecuteAsync(job)).ReturnsAsync(true);
+        _executorServiceMock.Setup(e => e.ExecuteRetryAsync(job, failedExecution, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(retryExecution);
 
         var service = CreateService();
 
         // Act
-        await service.ProcessRetriesAsync();
+        var retries = await service.ProcessRetriesAsync();
 
         // Assert
         _retryServiceMock.Verify(r => r.ShouldRetryAsync(job, failedExecution), Times.Once);
+        _executorServiceMock.Verify(e => e.ExecuteRetryAsync(job, failedExecution, It.IsAny<CancellationToken>()), Times.Once);
+        failedExecution.IsRetryable.Should().BeFalse();
+        retries.Should().ContainSingle().Which.Should().BeSameAs(retryExecution);
+    }
+
+    /// <summary>
+    /// Handler that counts invocations and can be told to fail, used by the <c>ProcessRetriesAsync</c> tests
+    /// that run against a real in-memory store.
+    /// </summary>
+    private sealed class CountingRetryHandler : IJobHandler
+    {
+        public static int Invocations;
+        public static bool FailRuns;
+
+        public Task<string> ExecuteAsync(Job job, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref Invocations);
+            if (FailRuns)
+                throw new InvalidOperationException("Simulated handler failure");
+
+            return Task.FromResult("ok");
+        }
+    }
+
+    private static void ResetCountingRetryHandler(bool failRuns)
+    {
+        CountingRetryHandler.Invocations = 0;
+        CountingRetryHandler.FailRuns = failRuns;
+    }
+
+    private static (JobSchedulerService Service, JobRepository Jobs, ExecutionRepository Executions, JobSchedulerContext Context) CreateRealStack()
+    {
+        var options = new DbContextOptionsBuilder<JobSchedulerContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options;
+        var context = new JobSchedulerContext(options);
+        var jobRepository = new JobRepository(context);
+        var executionRepository = new ExecutionRepository(context);
+        var concurrencyManager = new ConcurrencyManager(executionRepository);
+        var executor = new JobExecutorService(jobRepository, executionRepository, concurrencyManager);
+        var service = new JobSchedulerService(
+            jobRepository,
+            executionRepository,
+            executor,
+            new CronExpressionService(),
+            new RetryService(jobRepository, executionRepository),
+            concurrencyManager);
+
+        return (service, jobRepository, executionRepository, context);
+    }
+
+    /// <summary>
+    /// Verifies that after <see cref="JobSchedulerService.ProcessRetriesAsync()"/> no execution is left in
+    /// <see cref="ExecutionStatus.Running"/> without the handler having run, so a
+    /// <c>DisallowConcurrentExecution</c> job is not blocked by a placeholder row.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task ProcessRetriesAsync_AfterRetry_LeavesNoRunningExecutionsAndRunsHandlerOnce()
+    {
+        // Arrange
+        ResetCountingRetryHandler(failRuns: false);
+        var (service, jobs, executions, context) = CreateRealStack();
+        await using var _ = context;
+
+        var job = CreateValidJob();
+        job.HandlerType = typeof(CountingRetryHandler).AssemblyQualifiedName!;
+        job.DisallowConcurrentExecution = true;
+        job.MaxRetries = 1;
+        job.RetryBackoffSeconds = 1;
+        await jobs.AddAsync(job);
+        await jobs.SaveChangesAsync();
+
+        var failed = new JobExecution
+        {
+            Id = Guid.NewGuid(),
+            JobId = job.Id,
+            Status = ExecutionStatus.Failed,
+            AttemptNumber = 1,
+            IsRetryable = true,
+            ExecutorName = "test-executor",
+            StartedAt = DateTime.UtcNow.AddSeconds(-20),
+            CompletedAt = DateTime.UtcNow.AddSeconds(-10)
+        };
+        await executions.AddAsync(failed);
+        await executions.SaveChangesAsync();
+
+        // Act
+        var retries = await service.ProcessRetriesAsync();
+        var secondTick = await service.ProcessRetriesAsync();
+
+        // Assert
+        CountingRetryHandler.Invocations.Should().Be(1);
+        retries.Should().ContainSingle().Which.AttemptNumber.Should().Be(2);
+        secondTick.Should().BeEmpty();
+        (await executions.GetRunningExecutionsAsync()).Should().BeEmpty();
+        (await executions.GetConcurrentRunningCountAsync()).Should().Be(0);
+        (await executions.GetCurrentlyRunningCountAsync(job.Id)).Should().Be(0);
+    }
+
+    /// <summary>
+    /// Verifies that a failed execution is resumed at most once: after a retry is taken, the original failure is
+    /// no longer returned by <see cref="IExecutionRepository.GetFailedExecutionsRequiringRetryAsync"/> and later ticks
+    /// do not invoke the handler again.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task ProcessRetriesAsync_FailedRetry_IsNotResumedAgainOnLaterTicks()
+    {
+        // Arrange
+        ResetCountingRetryHandler(failRuns: true);
+        var (service, jobs, executions, context) = CreateRealStack();
+        await using var _ = context;
+
+        var job = CreateValidJob();
+        job.HandlerType = typeof(CountingRetryHandler).AssemblyQualifiedName!;
+        job.MaxRetries = 1;
+        job.RetryBackoffSeconds = 1;
+        await jobs.AddAsync(job);
+        await jobs.SaveChangesAsync();
+
+        var failed = new JobExecution
+        {
+            Id = Guid.NewGuid(),
+            JobId = job.Id,
+            Status = ExecutionStatus.Failed,
+            AttemptNumber = 1,
+            IsRetryable = true,
+            ExecutorName = "test-executor",
+            StartedAt = DateTime.UtcNow.AddSeconds(-20),
+            CompletedAt = DateTime.UtcNow.AddSeconds(-10)
+        };
+        await executions.AddAsync(failed);
+        await executions.SaveChangesAsync();
+
+        // Act
+        var firstTick = await service.ProcessRetriesAsync();
+        var failedAfterFirstTick = await executions.GetFailedExecutionsRequiringRetryAsync();
+        await service.ProcessRetriesAsync();
+        await service.ProcessRetriesAsync();
+
+        // Assert
+        firstTick.Should().ContainSingle().Which.AttemptNumber.Should().Be(2);
+        failedAfterFirstTick.Should().NotContain(e => e.Id == failed.Id);
+        CountingRetryHandler.Invocations.Should().Be(1);
+        (await jobs.GetByIdAsync(job.Id))!.Status.Should().Be(JobStatus.FailedPermanently);
+        (await executions.GetRunningExecutionsAsync()).Should().BeEmpty();
     }
 }

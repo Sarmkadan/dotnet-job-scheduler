@@ -119,14 +119,37 @@ public class JobExecutorService
     }
 
     /// <summary>
+    /// Resumes a failed execution's retry sequence. The next attempt is numbered
+    /// <c>failedExecution.AttemptNumber + 1</c>, runs under the same retry policy and backoff as
+    /// <see cref="ExecuteJobAsync(Job, CancellationToken)"/>, and is recorded as a new execution.
+    /// Callers are responsible for marking <paramref name="failedExecution"/> as no longer retryable
+    /// so it is not resumed twice.
+    /// </summary>
+    /// <exception cref="ArgumentNullException"><paramref name="job"/> or <paramref name="failedExecution"/> is null.</exception>
+    /// <exception cref="ConcurrencyException">The job cannot run because a concurrency limit is reached.</exception>
+    public virtual async Task<JobExecution> ExecuteRetryAsync(Job job, JobExecution failedExecution, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(job);
+        ArgumentNullException.ThrowIfNull(failedExecution);
+
+        await _concurrencyManager.EnsureCanExecuteAsync(job);
+
+        var executorName = string.IsNullOrWhiteSpace(failedExecution.ExecutorName)
+            ? Environment.MachineName
+            : failedExecution.ExecutorName;
+
+        return await RunWithRetryAsync(job, handler: null, executorName, cancellationToken, failedExecution.AttemptNumber);
+    }
+
+    /// <summary>
     /// Shared execution pipeline with retry logic: records the attempt, runs the handler under a timeout,
     /// classifies the outcome, publishes events, and always releases the concurrency slot.
     /// </summary>
-    private async Task<JobExecution> RunWithRetryAsync(Job job, IJobHandler? handler, string executorName, CancellationToken cancellationToken)
+    private async Task<JobExecution> RunWithRetryAsync(Job job, IJobHandler? handler, string executorName, CancellationToken cancellationToken, int previousAttempts = 0)
     {
         var retryPolicy = job.GetEffectiveRetryPolicy();
         JobExecution? finalExecution = null;
-        int attemptNumber = 0;
+        int attemptNumber = previousAttempts;
         bool willRetry = false;
 
         // Track if we should publish events
@@ -278,12 +301,13 @@ public class JobExecutorService
                 catch (Exception ex)
                 {
                     stopwatch.Stop();
-                    execution.MarkAsFailed(ex.Message, ex.StackTrace, true);
-
-                    SchedulerLog.ExecutionFailed(_logger, ex, job.Id, execution.Id, stopwatch.ElapsedMilliseconds, attemptNumber, ex.Message);
 
                     // Determine if this exception type should be retried
                     bool shouldRetry = retryPolicy.ShouldRetryOnException(ex.GetType().FullName ?? ex.GetType().Name);
+                    execution.MarkAsFailed(ex.Message, ex.StackTrace, shouldRetry);
+
+                    SchedulerLog.ExecutionFailed(_logger, ex, job.Id, execution.Id, stopwatch.ElapsedMilliseconds, attemptNumber, ex.Message);
+
                     willRetry = shouldRetry && attemptNumber <= retryPolicy.MaxRetries;
 
                     if (shouldPublishEvents)

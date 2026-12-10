@@ -281,10 +281,16 @@ public sealed class JobSchedulerService
             if (nextRetryTime > DateTime.UtcNow)
                 continue;
 
-            var retryExecution = _retryService.CreateRetryExecution(job, failedExecution);
-            await _executionRepository.AddAsync(retryExecution);
+            // Skip (without claiming) when the job cannot run now; the failure stays eligible for the next tick.
+            if (!await _concurrencyManager.CanExecuteAsync(job))
+                continue;
+
+            // Claim the failure before running the retry so it is never resumed twice.
+            failedExecution.IsRetryable = false;
+            _executionRepository.Update(failedExecution);
             await _executionRepository.SaveChangesAsync();
 
+            var retryExecution = await _executorService.ExecuteRetryAsync(job, failedExecution);
             retryExecutions.Add(retryExecution);
         }
 
