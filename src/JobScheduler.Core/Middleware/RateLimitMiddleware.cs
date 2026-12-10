@@ -4,10 +4,12 @@
 // CTO & Software Architect
 // =============================================================================
 
+using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
+using JobScheduler.Core.Services;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
-using JobScheduler.Core.Services;
 
 namespace JobScheduler.Core.Middleware;
 
@@ -22,9 +24,8 @@ public sealed class RateLimitMiddleware
     private readonly ILogger<RateLimitMiddleware> _logger;
     private readonly RateLimitSettings _settings;
 
-    // WHY: ConcurrentDictionary for thread-safe access without locks
-    private static readonly ConcurrentDictionary<string, RateLimitBucket> _buckets =
-        new();
+    // Instance-level buckets to avoid cross-test/middleware-instance leakage
+    private readonly ConcurrentDictionary<string, RateLimitBucket> _buckets = new();
 
     /// <summary>
     /// Initializes a new instance of the <see cref="RateLimitMiddleware"/> class.
@@ -46,12 +47,9 @@ public sealed class RateLimitMiddleware
     /// <returns>A task representing the asynchronous operation.</returns>
     public async Task InvokeAsync(HttpContext context)
     {
-        _logger.LogInformation("RateLimitMiddleware invoked for path {Path}", context.Request.Path);
-
         // Skip rate limiting for health check endpoints
         if (IsHealthCheckEndpoint(context.Request.Path))
         {
-            _logger.LogInformation("Skipping rate limiting for health check endpoint {Path}", context.Request.Path);
             await _next(context);
             return;
         }
@@ -74,7 +72,7 @@ public sealed class RateLimitMiddleware
             return;
         }
 
-        _logger.LogInformation("Rate limit check passed for client {ClientId}", clientId);
+        _logger.LogDebug("Rate limit check passed for client {ClientId}", clientId);
         await _next(context);
     }
 
@@ -82,7 +80,9 @@ public sealed class RateLimitMiddleware
     {
         // Prefer authenticated user ID over IP
         if (!string.IsNullOrEmpty(context.User?.Identity?.Name))
+        {
             return $"user:{context.User.Identity.Name}";
+        }
 
         var ipAddress = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
         return $"ip:{ipAddress}";
@@ -90,10 +90,36 @@ public sealed class RateLimitMiddleware
 
     private RateLimitBucket GetOrCreateBucket(string clientId)
     {
-        // WHY: Buckets are automatically pruned when accessed, preventing memory leaks
+        // Opportunistic eviction: prune expired buckets on access
+        if (_buckets.Count > _settings.RequestsPerWindow * 2)
+        {
+            PruneExpiredBuckets();
+        }
+
         return _buckets.AddOrUpdate(clientId,
             new RateLimitBucket(_settings.RequestsPerWindow, _settings.WindowSizeSeconds),
             (_, bucket) => bucket.IsExpired ? new RateLimitBucket(_settings.RequestsPerWindow, _settings.WindowSizeSeconds) : bucket);
+    }
+
+    /// <summary>
+    /// Removes expired buckets from the dictionary to prevent unbounded memory growth.
+    /// Called opportunistically when the bucket count grows large.
+    /// </summary>
+    private void PruneExpiredBuckets()
+    {
+        var expiredKeys = new List<string>();
+        foreach (var kvp in _buckets)
+        {
+            if (kvp.Value.IsExpired)
+            {
+                expiredKeys.Add(kvp.Key);
+            }
+        }
+
+        foreach (var key in expiredKeys)
+        {
+            _buckets.TryRemove(key, out _);
+        }
     }
 
     private static bool IsHealthCheckEndpoint(string path)
@@ -105,19 +131,21 @@ public sealed class RateLimitMiddleware
 /// <summary>
 /// Represents a rate limiting bucket that tracks requests within a time window.
 /// Uses a sliding window algorithm to count requests and determine if limit is exceeded.
+/// Thread-safe: all state mutations are protected by a lock.
 /// </summary>
 public sealed class RateLimitBucket
 {
     private readonly int _maxRequests;
     private readonly int _windowSizeSeconds;
+    private readonly object _lock = new();
     private Queue<DateTime> _requests;
-    private DateTime _createdAt;
+    private DateTime _lastRequestTime;
 
     /// <summary>
     /// Gets a value indicating whether this bucket has expired and should be recreated.
-    /// A bucket expires after twice its window size to prevent memory leaks.
+    /// A bucket expires after its window size with no recent requests, based on last request time.
     /// </summary>
-    public bool IsExpired => (DateTime.UtcNow - _createdAt).TotalSeconds > _windowSizeSeconds * 2;
+    public bool IsExpired => (DateTime.UtcNow - _lastRequestTime).TotalSeconds > _windowSizeSeconds;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="RateLimitBucket"/> class.
@@ -129,31 +157,38 @@ public sealed class RateLimitBucket
         _maxRequests = maxRequests;
         _windowSizeSeconds = windowSizeSeconds;
         _requests = new Queue<DateTime>();
-        _createdAt = DateTime.UtcNow;
+        _lastRequestTime = DateTime.UtcNow;
     }
 
     /// <summary>
     /// Determines whether a request is allowed based on the rate limit settings.
     /// Implements a sliding window algorithm: removes old requests outside the window,
     /// then checks if current count is below the maximum allowed.
+    /// Thread-safe: uses a lock to prevent concurrent queue corruption.
     /// </summary>
     /// <returns>True if the request is allowed, false if the rate limit has been exceeded.</returns>
     public bool AllowRequest()
     {
-        var now = DateTime.UtcNow;
-        var windowStart = now.AddSeconds(-_windowSizeSeconds);
-
-        // Remove requests outside the window
-        while (_requests.Count > 0 && _requests.Peek() < windowStart)
-            _requests.Dequeue();
-
-        if (_requests.Count < _maxRequests)
+        lock (_lock)
         {
-            _requests.Enqueue(now);
-            return true;
-        }
+            var now = DateTime.UtcNow;
+            var windowStart = now.AddSeconds(-_windowSizeSeconds);
 
-        return false;
+            // Remove requests outside the window
+            while (_requests.Count > 0 && _requests.Peek() < windowStart)
+            {
+                _requests.Dequeue();
+            }
+
+            if (_requests.Count < _maxRequests)
+            {
+                _requests.Enqueue(now);
+                _lastRequestTime = now;
+                return true;
+            }
+
+            return false;
+        }
     }
 
     /// <summary>

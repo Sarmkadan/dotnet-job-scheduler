@@ -1,6 +1,9 @@
 #nullable enable
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using Moq;
@@ -17,17 +20,6 @@ public sealed class RateLimitMiddlewareTests
         RequestsPerWindow = 10,
         WindowSizeSeconds = 60
     };
-
-    public RateLimitMiddlewareTests()
-    {
-        // Clear buckets between tests to ensure isolation
-        var bucketsField = typeof(RateLimitMiddleware).GetField("_buckets",
-            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
-        if (bucketsField?.GetValue(null) is ConcurrentDictionary<string, RateLimitBucket> buckets)
-        {
-            buckets.Clear();
-        }
-    }
 
     [Fact]
     public void Constructor_WithNullNext_ThrowsArgumentNullException()
@@ -229,5 +221,124 @@ public sealed class RateLimitMiddlewareTests
         var settings = new RateLimitSettings { RequestsPerWindow = 50, WindowSizeSeconds = 30 };
         Assert.Equal(50, settings.RequestsPerWindow);
         Assert.Equal(30, settings.WindowSizeSeconds);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_ParallelRequests_RespectsLimit()
+    {
+        // Arrange: limit 100, fire 200 parallel requests
+        var settings = new RateLimitSettings { RequestsPerWindow = 100, WindowSizeSeconds = 60 };
+        var middleware = new RateLimitMiddleware(_next, _loggerMock.Object, settings);
+
+        var tasks = new List<Task>();
+        var successCount = 0;
+        var failCount = 0;
+        var lockObj = new object();
+
+        for (int i = 0; i < 200; i++)
+        {
+            var context = new DefaultHttpContext();
+            context.Request.Path = "/api/jobs";
+            context.Connection.RemoteIpAddress = System.Net.IPAddress.Parse("10.0.0.1");
+
+            tasks.Add(Task.Run(async () =>
+            {
+                await middleware.InvokeAsync(context);
+                lock (lockObj)
+                {
+                    if (context.Response.StatusCode == StatusCodes.Status200OK)
+                        successCount++;
+                    else
+                        failCount++;
+                }
+            }));
+        }
+
+        await Task.WhenAll(tasks);
+
+        // Exactly 100 should pass, 100 should fail
+        Assert.Equal(100, successCount);
+        Assert.Equal(100, failCount);
+    }
+
+    [Fact]
+    public async Task GetOrCreateBucket_PrunesExpiredBuckets_WhenCountGrowsLarge()
+    {
+        // Arrange
+        var settings = new RateLimitSettings { RequestsPerWindow = 10, WindowSizeSeconds = 1 };
+        var middleware = new RateLimitMiddleware(_next, _loggerMock.Object, settings);
+
+        // Add 25 buckets (more than 2 * RequestsPerWindow = 20) to trigger pruning
+        for (int i = 0; i < 25; i++)
+        {
+            var context = new DefaultHttpContext();
+            context.Request.Path = "/api/jobs";
+            context.Connection.RemoteIpAddress = System.Net.IPAddress.Parse($"10.0.0.{i}");
+            await middleware.InvokeAsync(context);
+        }
+
+        // Wait for buckets to expire
+        await Task.Delay(1500);
+
+        // Add one more request to trigger pruning
+        var context2 = new DefaultHttpContext();
+        context2.Request.Path = "/api/jobs";
+        context2.Connection.RemoteIpAddress = System.Net.IPAddress.Parse("10.0.0.99");
+        await middleware.InvokeAsync(context2);
+
+        // Verify expired buckets were pruned by checking internal state via reflection
+        var bucketsField = typeof(RateLimitMiddleware).GetField("_buckets",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(bucketsField);
+        var buckets = bucketsField.GetValue(middleware) as ConcurrentDictionary<string, RateLimitBucket>;
+        Assert.NotNull(buckets);
+
+        // Should have pruned the 25 expired buckets, leaving only the new one
+        Assert.True(buckets.Count <= 2, $"Expected at most 2 buckets after pruning, got {buckets.Count}");
+    }
+
+    [Fact]
+    public async Task RateLimitBucket_IsExpired_BasedOnLastRequestTime()
+    {
+        // Arrange: 1 second window
+        var bucket = new RateLimitBucket(10, 1);
+
+        // Act: make a request
+        Assert.True(bucket.AllowRequest());
+
+        // Wait less than window - should not be expired
+        await Task.Delay(500);
+        Assert.False(bucket.IsExpired);
+
+        // Wait for window to pass since last request
+        await Task.Delay(1000);
+        Assert.True(bucket.IsExpired);
+    }
+
+    [Fact]
+    public async Task RateLimitBucket_AllowRequest_ThreadSafe()
+    {
+        // Arrange
+        var bucket = new RateLimitBucket(100, 60);
+        var tasks = new List<Task>();
+        var successCount = 0;
+        var lockObj = new object();
+
+        // Fire 200 parallel requests
+        for (int i = 0; i < 200; i++)
+        {
+            tasks.Add(Task.Run(() =>
+            {
+                if (bucket.AllowRequest())
+                {
+                    lock (lockObj) successCount++;
+                }
+            }));
+        }
+
+        await Task.WhenAll(tasks);
+
+        // Exactly 100 should succeed
+        Assert.Equal(100, successCount);
     }
 }

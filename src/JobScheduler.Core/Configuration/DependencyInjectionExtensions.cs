@@ -148,9 +148,10 @@ public static class DependencyInjectionExtensions
         }
 
         // Phase 2: Middleware registration
-        services.AddScoped<GlobalExceptionMiddleware>();
-        services.AddScoped<LoggingMiddleware>();
-        services.AddScoped<RateLimitMiddleware>();
+        // Middleware must be singleton - they are instantiated once at app startup
+        services.AddSingleton<GlobalExceptionMiddleware>();
+        services.AddSingleton<LoggingMiddleware>();
+        services.AddSingleton<RateLimitMiddleware>();
 
         // Phase 2: Controllers (will be registered automatically by ASP.NET Core)
 
