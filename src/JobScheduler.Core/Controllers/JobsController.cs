@@ -11,6 +11,7 @@ using JobScheduler.Core.Domain.Entities;
 using JobScheduler.Core.Domain.Models;
 using JobScheduler.Core.Services;
 using JobScheduler.Core.Exceptions;
+using JobStatus = JobScheduler.Core.Constants.JobStatus;
 
 namespace JobScheduler.Core.Controllers;
 

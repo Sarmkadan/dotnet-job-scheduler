@@ -9,6 +9,7 @@ using System.ComponentModel.DataAnnotations;
 using JobScheduler.Core.Constants;
 using JobScheduler.Core.Domain.Entities;
 using JobScheduler.Core.Exceptions;
+using Job = JobScheduler.Core.Domain.Entities.Job;
 
 namespace JobScheduler.Core.Domain.Models;
 

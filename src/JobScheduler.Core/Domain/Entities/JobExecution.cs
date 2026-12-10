@@ -66,7 +66,7 @@ public class JobExecution
     public double CpuUsagePercent { get; set; }
 
     /// <summary>The job associated with this execution.</summary>
-    public virtual Job Job { get; set; } = null!;
+    public Job Job { get; set; } = null!;
 
     /// <summary>
     /// Alias for <see cref="DurationMilliseconds"/> used by reporting and notification code.

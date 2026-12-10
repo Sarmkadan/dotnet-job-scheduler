@@ -62,7 +62,7 @@ public class JobScheduleHistory
     /// <summary>
     /// Gets or sets the job entity associated with this history entry.
     /// </summary>
-    public virtual Job Job { get; set; } = null!;
+    public Job Job { get; set; } = null!;
 
     /// <summary>
     /// Creates a new schedule history entry for a property change.

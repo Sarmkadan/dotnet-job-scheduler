@@ -7,6 +7,7 @@
 using System;
 using JobScheduler.Core.Constants;
 using JobScheduler.Core.Domain.Entities;
+using Job = JobScheduler.Core.Domain.Entities.Job;
 
 namespace JobScheduler.Core.Domain.Models;
 

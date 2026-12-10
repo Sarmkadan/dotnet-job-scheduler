@@ -33,10 +33,10 @@ public class JobDependency
     public string? CreatedBy { get; set; }
 
     /// <summary>Gets or sets the navigation property for the dependent job.</summary>
-    public virtual Job? Job { get; set; }
+    public Job? Job { get; set; }
 
     /// <summary>Gets or sets the navigation property for the prerequisite job.</summary>
-    public virtual Job? DependsOnJob { get; set; }
+    public Job? DependsOnJob { get; set; }
 
     public override string ToString()
     {
