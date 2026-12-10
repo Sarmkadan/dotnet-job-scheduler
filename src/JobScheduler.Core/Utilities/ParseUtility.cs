@@ -319,4 +319,31 @@ public static class ParseUtility
         sb.Append('"');
         return sb.ToString();
     }
+
+    /// <summary>
+    /// Safely parses enum from string with fallback to default value.
+    /// Case-insensitive and handles numeric values.
+    /// </summary>
+    public static bool TryParseEnumIgnoreCase<TEnum>(string? value, out TEnum result) where TEnum : struct, Enum
+    {
+        result = default;
+
+        if (string.IsNullOrWhiteSpace(value))
+            return false;
+
+        if (Enum.TryParse<TEnum>(value, ignoreCase: true, out var parsedResult))
+        {
+            result = parsedResult;
+            return true;
+        }
+
+        // Try parsing by numeric value
+        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var numValue) && Enum.IsDefined(typeof(TEnum), numValue))
+        {
+            result = (TEnum)Enum.ToObject(typeof(TEnum), numValue);
+            return true;
+        }
+
+        return false;
+    }
 }
