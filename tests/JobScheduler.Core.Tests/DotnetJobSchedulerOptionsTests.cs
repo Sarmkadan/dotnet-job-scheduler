@@ -50,34 +50,86 @@ public class DotnetJobSchedulerOptionsTests
     }
 
     [Theory]
-    [InlineData(int.MinValue)]
-    [InlineData(-1)]
-    [InlineData(0)]
+    [InlineData(1)]
     [InlineData(int.MaxValue)]
-    public void NumericProperties_AcceptBoundaryValues(int value)
+    public void PositiveProperties_AcceptValuesAtOrAboveMinimum(int value)
+    {
+        // Arrange
+        var options = new DotnetJobSchedulerOptions();
+
+        // Act
+        options.MaxConcurrentJobs = value;
+        options.DefaultTimeoutSeconds = value;
+        options.DefaultRetryBackoffSeconds = value;
+        options.QueuePollIntervalMs = value;
+
+        // Assert
+        Assert.Equal(value, options.MaxConcurrentJobs);
+        Assert.Equal(value, options.DefaultTimeoutSeconds);
+        Assert.Equal(value, options.DefaultRetryBackoffSeconds);
+        Assert.Equal(value, options.QueuePollIntervalMs);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(int.MinValue)]
+    public void PositiveProperties_RejectValuesBelowOne(int value)
     {
         // Arrange
         var options = new DotnetJobSchedulerOptions();
 
         // Act & Assert
-        // Since these are just auto-properties with no validation, they should accept any int value
-        options.MaxConcurrentJobs = value;
-        Assert.Equal(value, options.MaxConcurrentJobs);
+        var maxConcurrent = Assert.Throws<ArgumentOutOfRangeException>(() => options.MaxConcurrentJobs = value);
+        Assert.Equal("MaxConcurrentJobs", maxConcurrent.ParamName);
+        Assert.Equal(0, options.MaxConcurrentJobs);
 
-        options.DefaultTimeoutSeconds = value;
-        Assert.Equal(value, options.DefaultTimeoutSeconds);
+        var timeout = Assert.Throws<ArgumentOutOfRangeException>(() => options.DefaultTimeoutSeconds = value);
+        Assert.Equal("DefaultTimeoutSeconds", timeout.ParamName);
+        Assert.Equal(0, options.DefaultTimeoutSeconds);
 
+        var backoff = Assert.Throws<ArgumentOutOfRangeException>(() => options.DefaultRetryBackoffSeconds = value);
+        Assert.Equal("DefaultRetryBackoffSeconds", backoff.ParamName);
+        Assert.Equal(0, options.DefaultRetryBackoffSeconds);
+
+        var poll = Assert.Throws<ArgumentOutOfRangeException>(() => options.QueuePollIntervalMs = value);
+        Assert.Equal("QueuePollIntervalMs", poll.ParamName);
+        Assert.Equal(0, options.QueuePollIntervalMs);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(int.MaxValue)]
+    public void NonNegativeProperties_AcceptZeroAndAbove(int value)
+    {
+        // Arrange
+        var options = new DotnetJobSchedulerOptions();
+
+        // Act
         options.DefaultMaxRetries = value;
-        Assert.Equal(value, options.DefaultMaxRetries);
-
-        options.DefaultRetryBackoffSeconds = value;
-        Assert.Equal(value, options.DefaultRetryBackoffSeconds);
-
-        options.QueuePollIntervalMs = value;
-        Assert.Equal(value, options.QueuePollIntervalMs);
-
         options.CleanupIntervalMs = value;
+
+        // Assert
+        Assert.Equal(value, options.DefaultMaxRetries);
         Assert.Equal(value, options.CleanupIntervalMs);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(int.MinValue)]
+    public void NonNegativeProperties_RejectNegativeValues(int value)
+    {
+        // Arrange
+        var options = new DotnetJobSchedulerOptions();
+
+        // Act & Assert
+        var retries = Assert.Throws<ArgumentOutOfRangeException>(() => options.DefaultMaxRetries = value);
+        Assert.Equal("DefaultMaxRetries", retries.ParamName);
+        Assert.Equal(0, options.DefaultMaxRetries);
+
+        var cleanup = Assert.Throws<ArgumentOutOfRangeException>(() => options.CleanupIntervalMs = value);
+        Assert.Equal("CleanupIntervalMs", cleanup.ParamName);
+        Assert.Equal(0, options.CleanupIntervalMs);
     }
 
     [Fact]
