@@ -8,9 +8,9 @@ using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using JobScheduler.Core.Constants;
 using JobScheduler.Core.Domain.Entities;
 using JobScheduler.Core.Services;
-using JobScheduler.Core.Constants;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
@@ -160,6 +160,54 @@ public class WebhookNotificationServiceTests
     }
 
     [Fact]
+    public async Task RegisterWebhookAsync_ShouldThrowWhenUrlIsNull()
+    {
+        // Arrange
+        var httpClient = new HttpClient(); // not used
+        var logger = NullLogger<WebhookNotificationService>.Instance;
+        var memoryCache = new MemoryCache(new MemoryCacheOptions());
+        var cacheService = new CacheService(memoryCache, NullLogger<CacheService>.Instance);
+        var service = new WebhookNotificationService(httpClient, logger, cacheService);
+        var jobId = Guid.NewGuid();
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.RegisterWebhookAsync(jobId, null!, "secret"));
+    }
+
+    [Fact]
+    public async Task RegisterWebhookAsync_ShouldThrowWhenUrlIsEmpty()
+    {
+        // Arrange
+        var httpClient = new HttpClient(); // not used
+        var logger = NullLogger<WebhookNotificationService>.Instance;
+        var memoryCache = new MemoryCache(new MemoryCacheOptions());
+        var cacheService = new CacheService(memoryCache, NullLogger<CacheService>.Instance);
+        var service = new WebhookNotificationService(httpClient, logger, cacheService);
+        var jobId = Guid.NewGuid();
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.RegisterWebhookAsync(jobId, string.Empty, "secret"));
+    }
+
+    [Fact]
+    public async Task RegisterWebhookAsync_ShouldThrowWhenUrlIsInvalid()
+    {
+        // Arrange
+        var httpClient = new HttpClient(); // not used
+        var logger = NullLogger<WebhookNotificationService>.Instance;
+        var memoryCache = new MemoryCache(new MemoryCacheOptions());
+        var cacheService = new CacheService(memoryCache, NullLogger<CacheService>.Instance);
+        var service = new WebhookNotificationService(httpClient, logger, cacheService);
+        var jobId = Guid.NewGuid();
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.RegisterWebhookAsync(jobId, "not-a-valid-url", "secret"));
+    }
+
+    [Fact]
     public async Task RegisterWebhookAsync_ShouldValidateUrlAndStoreConfig()
     {
         // Arrange
@@ -247,6 +295,51 @@ public class WebhookNotificationServiceTests
         Assert.True(result.Success);
         Assert.Equal((int)HttpStatusCode.OK, result.StatusCode);
         Assert.Equal("Webhook is reachable", result.Message);
+    }
+
+    [Fact]
+    public async Task TestWebhookAsync_ShouldThrowWhenUrlIsNull()
+    {
+        // Arrange
+        var httpClient = new HttpClient(); // not used
+        var logger = NullLogger<WebhookNotificationService>.Instance;
+        var memoryCache = new MemoryCache(new MemoryCacheOptions());
+        var cacheService = new CacheService(memoryCache, NullLogger<CacheService>.Instance);
+        var service = new WebhookNotificationService(httpClient, logger, cacheService);
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.TestWebhookAsync(null!));
+    }
+
+    [Fact]
+    public async Task TestWebhookAsync_ShouldThrowWhenUrlIsEmpty()
+    {
+        // Arrange
+        var httpClient = new HttpClient(); // not used
+        var logger = NullLogger<WebhookNotificationService>.Instance;
+        var memoryCache = new MemoryCache(new MemoryCacheOptions());
+        var cacheService = new CacheService(memoryCache, NullLogger<CacheService>.Instance);
+        var service = new WebhookNotificationService(httpClient, logger, cacheService);
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.TestWebhookAsync(string.Empty));
+    }
+
+    [Fact]
+    public async Task TestWebhookAsync_ShouldThrowWhenUrlIsInvalid()
+    {
+        // Arrange
+        var httpClient = new HttpClient(); // not used
+        var logger = NullLogger<WebhookNotificationService>.Instance;
+        var memoryCache = new MemoryCache(new MemoryCacheOptions());
+        var cacheService = new CacheService(memoryCache, NullLogger<CacheService>.Instance);
+        var service = new WebhookNotificationService(httpClient, logger, cacheService);
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.TestWebhookAsync("not-a-valid-url"));
     }
 
     [Fact]
