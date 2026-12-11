@@ -175,6 +175,14 @@ public class CronExpressionService
             try
             {
                 nextLocal = schedule.GetNextOccurrence(referenceLocal);
+
+                // WHY: occurrences inside a DST gap (wall-clock time that does not exist) are skipped
+                // here, not by re-entering the retry loop. A high-frequency schedule can have up to
+                // 60 such occurrences, which would otherwise exhaust the attempt budget.
+                while (nextLocal != DateTime.MaxValue && tz.IsInvalidTime(DateTime.SpecifyKind(nextLocal, DateTimeKind.Unspecified)))
+                {
+                    nextLocal = schedule.GetNextOccurrence(nextLocal);
+                }
             }
             catch (ArgumentOutOfRangeException)
             {
@@ -185,17 +193,8 @@ public class CronExpressionService
             if (nextLocal == DateTime.MaxValue)
                 break;
 
-            // Convert the local occurrence back to UTC.  If the local time falls in a
-            // DST gap (a time that does not exist on the wall clock) advance by one
-            // minute and retry so we always land in a valid instant.
-            var nextLocalUnspecified = DateTime.SpecifyKind(nextLocal, DateTimeKind.Unspecified);
-            if (tz.IsInvalidTime(nextLocalUnspecified))
-            {
-                referenceLocal = nextLocal.AddMinutes(1);
-                continue;
-            }
-
-            return TimeZoneInfo.ConvertTimeToUtc(nextLocalUnspecified, tz);
+            // Ambiguous local times (fall-back) resolve to the standard-time instant.
+            return TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(nextLocal, DateTimeKind.Unspecified), tz);
         }
 
         throw new CronExpressionException(cronExpression,
