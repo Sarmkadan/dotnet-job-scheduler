@@ -26,6 +26,8 @@ public static class SchedulerMetrics
     /// </summary>
     public const string MeterName = "JobScheduler";
 
+    private const string ExecutionsUnit = "executions";
+
     /// <summary>
     /// The ActivitySource instance for creating spans/traces.
     /// </summary>
@@ -71,17 +73,17 @@ public static class SchedulerMetrics
 
         ExecutionsStarted = Meter.CreateCounter<int>(
             name: "jobscheduler.executions.started",
-            unit: "executions",
+            unit: ExecutionsUnit,
             description: "Number of job execution attempts started");
 
         ExecutionsSucceeded = Meter.CreateCounter<int>(
             name: "jobscheduler.executions.succeeded",
-            unit: "executions",
+            unit: ExecutionsUnit,
             description: "Number of successful job executions");
 
         ExecutionsFailed = Meter.CreateCounter<int>(
             name: "jobscheduler.executions.failed",
-            unit: "executions",
+            unit: ExecutionsUnit,
             description: "Number of failed job executions");
 
         ExecutionDuration = Meter.CreateHistogram<double>(
