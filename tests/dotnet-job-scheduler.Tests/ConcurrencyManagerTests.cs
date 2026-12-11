@@ -622,4 +622,218 @@ public sealed class ConcurrencyManagerTests
         // The counter should be exactly equal to the number of increments
         stats["GlobalRunning"].Should().Be(iterations);
     }
+
+    private static JobExecution CreateRunningExecution(Guid jobId) => new() { JobId = jobId };
+
+    /// <summary>
+    /// Tests that <see cref="ConcurrencyManager.CanExecuteAsync"/> returns false when the global running count exceeds the limit,
+    /// even though the job itself has no running instances.
+    /// </summary>
+    [Fact]
+    public async Task CanExecuteAsync_GlobalCountAboveLimit_WithNoJobInstances_ReturnsFalse()
+    {
+        // Arrange
+        var job = CreateJob(maxConcurrent: 5);
+        _executionRepoMock.Setup(r => r.GetConcurrentRunningCountAsync())
+            .ReturnsAsync(12);
+        _executionRepoMock.Setup(r => r.GetCurrentlyRunningCountAsync(job.Id))
+            .ReturnsAsync(0);
+
+        var manager = CreateManager(maxGlobalConcurrency: 10);
+
+        // Act
+        var result = await manager.CanExecuteAsync(job);
+
+        // Assert
+        result.Should().BeFalse();
+    }
+
+    /// <summary>
+    /// Tests that <see cref="ConcurrencyManager.CanExecuteAsync"/> blocks a job with DisallowConcurrentExecution once one instance is running,
+    /// regardless of MaxConcurrentExecutions.
+    /// </summary>
+    [Fact]
+    public async Task CanExecuteAsync_DisallowConcurrentExecution_OneRunningInstance_ReturnsFalse()
+    {
+        // Arrange
+        var job = CreateJob(maxConcurrent: 5);
+        job.DisallowConcurrentExecution = true;
+        _executionRepoMock.Setup(r => r.GetConcurrentRunningCountAsync())
+            .ReturnsAsync(1);
+        _executionRepoMock.Setup(r => r.GetCurrentlyRunningCountAsync(job.Id))
+            .ReturnsAsync(1);
+
+        var manager = CreateManager(maxGlobalConcurrency: 10);
+
+        // Act
+        var result = await manager.CanExecuteAsync(job);
+
+        // Assert
+        result.Should().BeFalse();
+    }
+
+    /// <summary>
+    /// Tests that <see cref="ConcurrencyManager.CanExecuteAsync"/> allows a job with DisallowConcurrentExecution to start when nothing is running.
+    /// </summary>
+    [Fact]
+    public async Task CanExecuteAsync_DisallowConcurrentExecution_NoRunningInstances_ReturnsTrue()
+    {
+        // Arrange
+        var job = CreateJob(maxConcurrent: 5);
+        job.DisallowConcurrentExecution = true;
+        _executionRepoMock.Setup(r => r.GetConcurrentRunningCountAsync())
+            .ReturnsAsync(0);
+        _executionRepoMock.Setup(r => r.GetCurrentlyRunningCountAsync(job.Id))
+            .ReturnsAsync(0);
+
+        var manager = CreateManager(maxGlobalConcurrency: 10);
+
+        // Act
+        var result = await manager.CanExecuteAsync(job);
+
+        // Assert
+        result.Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Tests that <see cref="ConcurrencyManager.CanExecuteAsync"/> with MaxConcurrentExecutions = 3 allows a new execution
+    /// when 2 are running and blocks it when 3 are running.
+    /// </summary>
+    [Theory]
+    [InlineData(2, true)]
+    [InlineData(3, false)]
+    public async Task CanExecuteAsync_MaxConcurrentExecutionsThree_BlocksAtThreeRunning(int runningCount, bool expected)
+    {
+        // Arrange
+        var job = CreateJob(maxConcurrent: 3);
+        _executionRepoMock.Setup(r => r.GetConcurrentRunningCountAsync())
+            .ReturnsAsync(runningCount);
+        _executionRepoMock.Setup(r => r.GetCurrentlyRunningCountAsync(job.Id))
+            .ReturnsAsync(runningCount);
+
+        var manager = CreateManager(maxGlobalConcurrency: 10);
+
+        // Act
+        var result = await manager.CanExecuteAsync(job);
+
+        // Assert
+        result.Should().Be(expected);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="ConcurrencyManager.EnsureCanExecuteAsync"/> throws a <see cref="ConcurrencyException"/> whose
+    /// JobId, current count and max allowed describe the rejected job.
+    /// </summary>
+    [Fact]
+    public async Task EnsureCanExecuteAsync_WhenRejected_ExceptionCarriesJobIdAndCounts()
+    {
+        // Arrange
+        var job = CreateJob(maxConcurrent: 3);
+        _executionRepoMock.Setup(r => r.GetConcurrentRunningCountAsync())
+            .ReturnsAsync(3);
+        _executionRepoMock.Setup(r => r.GetCurrentlyRunningCountAsync(job.Id))
+            .ReturnsAsync(3);
+
+        var manager = CreateManager(maxGlobalConcurrency: 10);
+
+        // Act & Assert
+        var ex = await Assert.ThrowsAsync<ConcurrencyException>(() => manager.EnsureCanExecuteAsync(job));
+        ex.JobId.Should().Be(job.Id);
+        ex.CurrentConcurrentExecutions.Should().Be(3);
+        ex.MaxAllowed.Should().Be(3);
+    }
+
+    /// <summary>
+    /// Tests that 1000 parallel Increment/Decrement pairs never drive the per-job or global counter below zero
+    /// and leave both at exactly zero.
+    /// </summary>
+    [Fact]
+    public void DecrementConcurrencyCount_ParallelPairs_NeverNegativeAndEndsAtZero()
+    {
+        // Arrange
+        var jobId = Guid.NewGuid();
+        var manager = CreateManager(maxGlobalConcurrency: 2000);
+        var negativeObservations = 0;
+
+        // Act
+        Parallel.For(0, 1000, _ =>
+        {
+            manager.IncrementConcurrencyCount(jobId);
+            manager.DecrementConcurrencyCount(jobId);
+
+            if (manager.GetJobConcurrencyCount(jobId) < 0 || manager.GetGlobalConcurrencyCount() < 0)
+            {
+                Interlocked.Increment(ref negativeObservations);
+            }
+        });
+
+        // Assert
+        negativeObservations.Should().Be(0);
+        manager.GetJobConcurrencyCount(jobId).Should().Be(0);
+        manager.GetGlobalConcurrencyCount().Should().Be(0);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="ConcurrencyManager.SynchronizeWithDatabaseAsync"/> discards stale cached counts and replaces them
+    /// with the per-job counts from the repository and the authoritative global count.
+    /// </summary>
+    [Fact]
+    public async Task SynchronizeWithDatabaseAsync_ReplacesCachedCountsWithRepositoryCounts()
+    {
+        // Arrange
+        var staleJobId = Guid.NewGuid();
+        var jobA = Guid.NewGuid();
+        var jobB = Guid.NewGuid();
+        var manager = CreateManager(maxGlobalConcurrency: 20);
+
+        for (int i = 0; i < 5; i++)
+        {
+            manager.IncrementConcurrencyCount(staleJobId);
+        }
+
+        _executionRepoMock.Setup(r => r.GetRunningExecutionsAsync())
+            .ReturnsAsync(new List<JobExecution>
+            {
+                CreateRunningExecution(jobA),
+                CreateRunningExecution(jobB),
+                CreateRunningExecution(jobB)
+            });
+        // Global count includes executions started by other nodes, so it is not the sum of the returned executions.
+        _executionRepoMock.Setup(r => r.GetConcurrentRunningCountAsync())
+            .ReturnsAsync(7);
+
+        // Act
+        await manager.SynchronizeWithDatabaseAsync();
+
+        // Assert
+        manager.GetJobConcurrencyCount(staleJobId).Should().Be(0);
+        manager.GetJobConcurrencyCount(jobA).Should().Be(1);
+        manager.GetJobConcurrencyCount(jobB).Should().Be(2);
+        manager.GetGlobalConcurrencyCount().Should().Be(7);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="ConcurrencyManager.GetConcurrencyStats"/> counts only jobs with a positive count as
+    /// JobsWithExecutions, while TotalCachedJobs still includes drained entries.
+    /// </summary>
+    [Fact]
+    public void GetConcurrencyStats_DrainedJob_NotCountedAsJobWithExecutions()
+    {
+        // Arrange
+        var drainedJobId = Guid.NewGuid();
+        var activeJobId = Guid.NewGuid();
+        var manager = CreateManager(maxGlobalConcurrency: 20);
+
+        // Act
+        manager.IncrementConcurrencyCount(drainedJobId);
+        manager.IncrementConcurrencyCount(activeJobId);
+        manager.DecrementConcurrencyCount(drainedJobId);
+
+        // Assert
+        var stats = manager.GetConcurrencyStats();
+        stats["GlobalRunning"].Should().Be(1);
+        stats["GlobalLimit"].Should().Be(20);
+        stats["JobsWithExecutions"].Should().Be(1);
+        stats["TotalCachedJobs"].Should().Be(2);
+    }
 }
