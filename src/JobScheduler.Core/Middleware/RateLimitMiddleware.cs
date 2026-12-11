@@ -20,6 +20,8 @@ namespace JobScheduler.Core.Middleware;
 /// </summary>
 public sealed class RateLimitMiddleware
 {
+    private const string RetryAfterHeaderName = "Retry-After";
+
     private readonly RequestDelegate _next;
     private readonly ILogger<RateLimitMiddleware> _logger;
     private readonly RateLimitSettings _settings;
@@ -61,7 +63,7 @@ public sealed class RateLimitMiddleware
         {
             _logger.LogWarning("Rate limit exceeded for client {ClientId}", clientId);
             context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-            context.Response.Headers["Retry-After"] = _settings.WindowSizeSeconds.ToString();
+            context.Response.Headers[RetryAfterHeaderName] = _settings.WindowSizeSeconds.ToString();
 
             await context.Response.WriteAsJsonAsync(new
             {
@@ -207,17 +209,20 @@ public sealed class RateLimitBucket
 /// </summary>
 public sealed class RateLimitSettings
 {
+    private const int DefaultRequestsPerWindow = 1000;
+    private const int DefaultWindowSizeSeconds = 60;
+
     /// <summary>
     /// Gets or sets the maximum number of requests allowed within the window size period.
     /// Default value is 1000 requests.
     /// </summary>
-    public int RequestsPerWindow { get; set; } = 1000;
+    public int RequestsPerWindow { get; set; } = DefaultRequestsPerWindow;
 
     /// <summary>
     /// Gets or sets the size of the sliding window in seconds.
     /// Default value is 60 seconds (1 minute).
     /// </summary>
-    public int WindowSizeSeconds { get; set; } = 60;
+    public int WindowSizeSeconds { get; set; } = DefaultWindowSizeSeconds;
 
     /// <summary>
     /// Returns a string representation of the rate limit settings, including the
