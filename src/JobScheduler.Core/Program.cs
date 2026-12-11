@@ -123,19 +123,26 @@ public sealed class SchedulerHostedService : BackgroundService
             while (!stoppingToken.IsCancellationRequested)
             {
                 using var scope = _serviceProvider.CreateScope();
-                var schedulerService = scope.ServiceProvider.GetRequiredService<JobSchedulerService>();
 
-                // Execute due jobs
-                var executions = await schedulerService.ExecuteDueJobsAsync(stoppingToken);
-
-                // Process retries
-                var retries = await schedulerService.ProcessRetriesAsync();
-
-                // Get and log statistics periodically
-                if ((executions.Any() || retries.Any()) && !stoppingToken.IsCancellationRequested)
+                // WHY: leader election is opt-in. When it is not registered, GetService returns null and
+                // every tick runs as before. When it is, only the lease holder fires jobs and retries.
+                var leaderElection = scope.ServiceProvider.GetService<ILeaderElectionService>();
+                if (leaderElection is null || await leaderElection.TryAcquireLeadershipAsync(stoppingToken))
                 {
-                    var stats = await schedulerService.GetSchedulerStatisticsAsync();
-                    SchedulerLog.SchedulerStats(_logger, stats.TotalJobs, stats.RunningExecutions, stats.TotalExecutions, stats.AverageSuccessRate);
+                    var schedulerService = scope.ServiceProvider.GetRequiredService<JobSchedulerService>();
+
+                    // Execute due jobs
+                    var executions = await schedulerService.ExecuteDueJobsAsync(stoppingToken);
+
+                    // Process retries
+                    var retries = await schedulerService.ProcessRetriesAsync();
+
+                    // Get and log statistics periodically
+                    if ((executions.Any() || retries.Any()) && !stoppingToken.IsCancellationRequested)
+                    {
+                        var stats = await schedulerService.GetSchedulerStatisticsAsync();
+                        SchedulerLog.SchedulerStats(_logger, stats.TotalJobs, stats.RunningExecutions, stats.TotalExecutions, stats.AverageSuccessRate);
+                    }
                 }
 
                 await Task.Delay(5000, stoppingToken);
@@ -157,6 +164,24 @@ public sealed class SchedulerHostedService : BackgroundService
         {
             SchedulerLog.SchedulerStopping(_logger);
             await GracefulShutdownAsync(stoppingToken);
+        }
+
+        // Hand the lease over so another node can take over without waiting for it to expire.
+        await ReleaseLeadershipAsync();
+    }
+
+    /// <summary>
+    /// Releases the leader lease if leader election is registered. Runs in a fresh scope because the
+    /// loop creates one scope per tick and the leader instance is not kept between ticks.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    private async Task ReleaseLeadershipAsync()
+    {
+        using var scope = _serviceProvider.CreateScope();
+        var leaderElection = scope.ServiceProvider.GetService<ILeaderElectionService>();
+        if (leaderElection is not null)
+        {
+            await leaderElection.ReleaseLeadershipAsync();
         }
     }
 

@@ -150,9 +150,8 @@ public sealed class DatabaseLeaderElectionService : ILeaderElectionService
     /// <param name="cancellationToken">Optional token to cancel the operation.</param>
     public async Task ReleaseLeadershipAsync(CancellationToken cancellationToken = default)
     {
-        if (!_isLeader)
-            return;
-
+        // WHY: no _isLeader guard. The query only matches a row this instance owns, so a call on a
+        // fresh instance (the hosted loop creates one per tick) is a no-op when another node leads.
         try
         {
             var lockRow = await _context.SchedulerLeaderLocks
@@ -182,8 +181,6 @@ public sealed class DatabaseLeaderElectionService : ILeaderElectionService
     /// </summary>
     /// <returns>The JobSchedulerContext instance.</returns>
     public JobSchedulerContext GetContextForTesting() => _context;
-
-    public override string ToString() => $"DatabaseLeaderElectionService {{ Id = {_context?.SchedulerLeaderLocks?.FirstOrDefault()?.Id ?? 0}, LockName = {LockName}, LeaderInstanceId = {_instanceId}, LeaseExpiresAt = {_context?.SchedulerLeaderLocks?.FirstOrDefault()?.LeaseExpiresAt ?? default}, AcquiredAt = {_context?.SchedulerLeaderLocks?.FirstOrDefault()?.AcquiredAt ?? default} }}";
 }
 
 /// <summary>
