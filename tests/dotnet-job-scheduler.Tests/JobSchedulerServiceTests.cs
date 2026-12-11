@@ -671,6 +671,253 @@ public sealed class JobSchedulerServiceTests
     }
 
     /// <summary>
+    /// Verifies that <see cref="JobSchedulerService.ExecuteDueJobsAsync(CancellationToken)"/> returns immediately with no executions
+    /// and writes nothing when the cancellation token is already cancelled.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task ExecuteDueJobsAsync_WithCancelledToken_ExecutesNothingAndWritesNothing()
+    {
+        // Arrange
+        var job = CreateValidJob();
+        SetupDueJobs(job);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        // Act
+        var executions = await CreateService().ExecuteDueJobsAsync(cts.Token);
+
+        // Assert
+        executions.Should().BeEmpty();
+        _concurrencyManagerMock.Verify(c => c.CanExecuteAsync(It.IsAny<Job>()), Times.Never);
+        _executorServiceMock.Verify(e => e.ExecuteJobAsync(It.IsAny<Job>(), It.IsAny<CancellationToken>()), Times.Never);
+        _jobRepoMock.Verify(r => r.Update(It.IsAny<Job>()), Times.Never);
+        _jobRepoMock.Verify(r => r.SaveChangesAsync(), Times.Never);
+        _executionRepoMock.VerifyNoOtherCalls();
+    }
+
+    /// <summary>
+    /// Verifies that a due job rejected by <see cref="ConcurrencyManager.CanExecuteAsync(Job)"/> is skipped and that its
+    /// <see cref="Job.NextExecutionAt"/> and persisted state are left untouched.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task ExecuteDueJobsAsync_WhenConcurrencyDenies_SkipsJobAndKeepsNextExecutionAt()
+    {
+        // Arrange
+        var job = CreateValidJob();
+        var originalNextExecution = DateTime.UtcNow.AddMinutes(-1);
+        job.NextExecutionAt = originalNextExecution;
+        _jobRepoMock.Setup(r => r.GetScheduledJobsForExecutionAsync()).ReturnsAsync(new List<Job> { job });
+        _jobRepoMock.Setup(r => r.GetMisfiredJobsAsync()).ReturnsAsync(new List<Job>());
+        _concurrencyManagerMock.Setup(c => c.CanExecuteAsync(job)).ReturnsAsync(false);
+
+        // Act
+        var executions = await CreateService().ExecuteDueJobsAsync();
+
+        // Assert
+        executions.Should().BeEmpty();
+        job.NextExecutionAt.Should().Be(originalNextExecution);
+        _executionRepoMock.Verify(r => r.GetCurrentlyRunningCountAsync(It.IsAny<Guid>()), Times.Never);
+        _executorServiceMock.Verify(e => e.ExecuteJobAsync(It.IsAny<Job>(), It.IsAny<CancellationToken>()), Times.Never);
+        _jobRepoMock.Verify(r => r.Update(It.IsAny<Job>()), Times.Never);
+        _jobRepoMock.Verify(r => r.SaveChangesAsync(), Times.Never);
+    }
+
+    /// <summary>
+    /// Verifies that a suspended job passing the concurrency check is still skipped by <see cref="Job.CanExecuteNow(int)"/>.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task ExecuteDueJobsAsync_WithSuspendedJob_SkipsExecution()
+    {
+        // Arrange
+        var job = CreateValidJob();
+        job.Status = JobStatus.Suspended;
+        SetupDueJobs(job);
+
+        // Act
+        var executions = await CreateService().ExecuteDueJobsAsync();
+
+        // Assert
+        executions.Should().BeEmpty();
+        _executionRepoMock.Verify(r => r.GetCurrentlyRunningCountAsync(job.Id), Times.Once);
+        _executorServiceMock.Verify(e => e.ExecuteJobAsync(It.IsAny<Job>(), It.IsAny<CancellationToken>()), Times.Never);
+        _jobRepoMock.Verify(r => r.Update(It.IsAny<Job>()), Times.Never);
+    }
+
+    /// <summary>
+    /// Verifies that a <see cref="ConcurrencyException"/> thrown for one job (claimed by another scheduler instance)
+    /// is swallowed and the remaining due jobs in the batch still execute.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task ExecuteDueJobsAsync_WhenJobClaimedElsewhere_SwallowsExceptionAndExecutesRemainingJobs()
+    {
+        // Arrange
+        var jobA = CreateValidJob("job-a");
+        var jobB = CreateValidJob("job-b");
+        SetupDueJobs(jobA, jobB);
+        _executorServiceMock.Setup(e => e.ExecuteJobAsync(jobA, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new ConcurrencyException(jobA.Id, 1, 1));
+        _executorServiceMock.Setup(e => e.ExecuteJobAsync(jobB, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(CreateExecution(jobB));
+
+        // Act
+        var executions = await CreateService().ExecuteDueJobsAsync();
+
+        // Assert
+        executions.Should().ContainSingle().Which.JobId.Should().Be(jobB.Id);
+        _executorServiceMock.Verify(e => e.ExecuteJobAsync(jobB, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    /// <summary>
+    /// Verifies that an unexpected exception thrown while executing one due job is contained and the next job in the batch still executes.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task ExecuteDueJobsAsync_WhenJobThrows_ContinuesWithRemainingJobs()
+    {
+        // Arrange
+        var jobA = CreateValidJob("job-a");
+        var jobB = CreateValidJob("job-b");
+        SetupDueJobs(jobA, jobB);
+        _executorServiceMock.Setup(e => e.ExecuteJobAsync(jobA, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("handler exploded"));
+        _executorServiceMock.Setup(e => e.ExecuteJobAsync(jobB, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(CreateExecution(jobB));
+
+        // Act
+        var executions = await CreateService().ExecuteDueJobsAsync();
+
+        // Assert
+        executions.Should().ContainSingle().Which.JobId.Should().Be(jobB.Id);
+        _executorServiceMock.Verify(e => e.ExecuteJobAsync(jobB, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    /// <summary>
+    /// Verifies that after a successful run a job without a time zone gets its <see cref="Job.NextExecutionAt"/>
+    /// recomputed from the current UTC time and persisted.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task ExecuteDueJobsAsync_AfterSuccess_RecomputesNextExecutionFromUtcNow()
+    {
+        // Arrange
+        var job = CreateValidJob();
+        job.NextExecutionAt = DateTime.UtcNow.AddMinutes(-1);
+        var nextRun = DateTime.UtcNow.AddHours(1);
+        DateTime? capturedBase = null;
+        SetupDueJobs(job);
+        _executorServiceMock.Setup(e => e.ExecuteJobAsync(job, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(CreateExecution(job));
+        _cronServiceMock.Setup(c => c.GetNextExecutionTime(job.CronExpression, It.IsAny<DateTime?>()))
+            .Callback<string, DateTime?>((_, baseTime) => capturedBase = baseTime)
+            .Returns(nextRun);
+
+        // Act
+        var before = DateTime.UtcNow;
+        await CreateService().ExecuteDueJobsAsync();
+        var after = DateTime.UtcNow;
+
+        // Assert
+        capturedBase.Should().NotBeNull();
+        capturedBase!.Value.Should().BeOnOrAfter(before).And.BeOnOrBefore(after);
+        job.NextExecutionAt.Should().Be(nextRun);
+        _jobRepoMock.Verify(r => r.Update(job), Times.Once);
+        _jobRepoMock.Verify(r => r.SaveChangesAsync(), Times.Once);
+    }
+
+    /// <summary>
+    /// Verifies that after a successful run a job with a time zone gets its <see cref="Job.NextExecutionAt"/>
+    /// recomputed through the zoned cron calculation from the current UTC time, and not the plain UTC calculation.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task ExecuteDueJobsAsync_AfterSuccessWithTimeZone_RecomputesNextExecutionInZone()
+    {
+        // Arrange
+        var job = CreateValidJob();
+        job.TimeZoneId = "Europe/Berlin";
+        job.NextExecutionAt = DateTime.UtcNow.AddMinutes(-1);
+        var nextRun = DateTime.UtcNow.AddHours(1);
+        SetupDueJobs(job);
+        _executorServiceMock.Setup(e => e.ExecuteJobAsync(job, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(CreateExecution(job));
+        _cronServiceMock.Setup(c => c.GetNextExecutionTimeInZone(job.CronExpression, job.TimeZoneId, It.IsAny<DateTime?>()))
+            .Returns(nextRun);
+
+        // Act
+        var before = DateTime.UtcNow;
+        await CreateService().ExecuteDueJobsAsync();
+        var after = DateTime.UtcNow;
+
+        // Assert
+        _cronServiceMock.Verify(c => c.GetNextExecutionTimeInZone(
+            job.CronExpression, job.TimeZoneId,
+            It.Is<DateTime?>(b => b >= before && b <= after)), Times.Once);
+        _cronServiceMock.Verify(c => c.GetNextExecutionTime(It.IsAny<string>(), It.IsAny<DateTime?>()), Times.Never);
+        job.NextExecutionAt.Should().Be(nextRun);
+        _jobRepoMock.Verify(r => r.Update(job), Times.Once);
+    }
+
+    /// <summary>
+    /// Verifies that a job the executor leaves in <see cref="JobStatus.FailedPermanently"/> keeps its
+    /// <see cref="Job.NextExecutionAt"/> and is not rescheduled or persisted again.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task ExecuteDueJobsAsync_WhenJobEndsFailedPermanently_DoesNotReschedule()
+    {
+        // Arrange
+        var job = CreateValidJob();
+        var originalNextExecution = DateTime.UtcNow.AddMinutes(-1);
+        job.NextExecutionAt = originalNextExecution;
+        SetupDueJobs(job);
+        _executorServiceMock.Setup(e => e.ExecuteJobAsync(job, It.IsAny<CancellationToken>()))
+            .Callback<Job, CancellationToken>((j, _) => j.Status = JobStatus.FailedPermanently)
+            .ReturnsAsync(CreateExecution(job, ExecutionStatus.Failed));
+
+        // Act
+        var executions = await CreateService().ExecuteDueJobsAsync();
+
+        // Assert
+        executions.Should().ContainSingle();
+        job.Status.Should().Be(JobStatus.FailedPermanently);
+        job.NextExecutionAt.Should().Be(originalNextExecution);
+        _cronServiceMock.Verify(c => c.GetNextExecutionTime(It.IsAny<string>(), It.IsAny<DateTime?>()), Times.Never);
+        _cronServiceMock.Verify(c => c.GetNextExecutionTimeInZone(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<DateTime?>()), Times.Never);
+        _jobRepoMock.Verify(r => r.Update(It.IsAny<Job>()), Times.Never);
+        _jobRepoMock.Verify(r => r.SaveChangesAsync(), Times.Never);
+    }
+
+    /// <summary>
+    /// Configures the repositories and concurrency manager so that the given jobs are returned as due and allowed to run.
+    /// </summary>
+    /// <param name="jobs">The jobs to report as due.</param>
+    private void SetupDueJobs(params Job[] jobs)
+    {
+        _jobRepoMock.Setup(r => r.GetScheduledJobsForExecutionAsync()).ReturnsAsync(jobs.ToList());
+        _jobRepoMock.Setup(r => r.GetMisfiredJobsAsync()).ReturnsAsync(new List<Job>());
+        foreach (var job in jobs)
+            _concurrencyManagerMock.Setup(c => c.CanExecuteAsync(job)).ReturnsAsync(true);
+    }
+
+    /// <summary>
+    /// Creates an execution record for the given job, used as the result of a mocked executor call.
+    /// </summary>
+    /// <param name="job">The job the execution belongs to.</param>
+    /// <param name="status">The execution status to report.</param>
+    /// <returns>A new <see cref="JobExecution"/> for the job.</returns>
+    private static JobExecution CreateExecution(Job job, ExecutionStatus status = ExecutionStatus.Success) => new()
+    {
+        Id = Guid.NewGuid(),
+        JobId = job.Id,
+        Status = status,
+        CompletedAt = DateTime.UtcNow
+    };
+
+    /// <summary>
     /// Mirrors the repository: a misfired job is returned by both the due query and the misfired query.
     /// </summary>
     /// <param name="job">The job to return from both queries.</param>
