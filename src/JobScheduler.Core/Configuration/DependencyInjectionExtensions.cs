@@ -99,6 +99,16 @@ public static class DependencyInjectionExtensions
             options.MaxConcurrentJobs,
             sp.GetService<ILogger<ConcurrencyManager>>()));
 
+        // Handler allowlist, built from every AddJobHandler<T>() call. Holds only types, so it is a singleton.
+        services.AddSingleton(sp =>
+        {
+            var registry = new JobHandlerRegistry(options.AllowUnregisteredHandlerTypes);
+            foreach (var registration in sp.GetServices<JobHandlerRegistration>())
+                registry.Register(registration.HandlerType, registration.Name);
+
+            return registry;
+        });
+
         services.AddScoped<RetryService>();
         services.AddScoped<JobExecutorService>();
         services.AddScoped<JobSchedulerService>();
@@ -281,6 +291,13 @@ public sealed class JobSchedulerOptions
 
     /// <summary>Enable automatic cleanup of orphaned executions</summary>
     public bool EnableCleanup { get; set; } = true;
+
+    /// <summary>
+    /// Whether jobs may name a handler type that was not registered with <c>AddJobHandler</c>. Such handlers are
+    /// created by reflection without constructor injection, and each run logs a warning. Defaults to <see langword="true"/>.
+    /// When <see langword="false"/>, <c>CreateJobAsync</c> rejects unregistered handler types and execution refuses to run them.
+    /// </summary>
+    public bool AllowUnregisteredHandlerTypes { get; set; } = true;
 
     /// <summary>Cleanup interval in milliseconds</summary>
     public int CleanupIntervalMs { get; set; } = SchedulerConstants.CleanupIntervalMs;

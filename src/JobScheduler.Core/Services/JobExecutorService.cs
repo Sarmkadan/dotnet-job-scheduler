@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using JobScheduler.Core.Constants;
@@ -42,6 +43,8 @@ public class JobExecutorService
     private readonly ConcurrencyManager _concurrencyManager;
     private readonly IEventPublisher? _eventPublisher;
     private readonly ILogger<JobExecutorService> _logger;
+    private readonly IServiceProvider? _serviceProvider;
+    private readonly JobHandlerRegistry? _handlerRegistry;
 
     /// <summary>
     /// Creates an executor service without a logger.
@@ -78,12 +81,45 @@ public class JobExecutorService
         ConcurrencyManager concurrencyManager,
         ILogger<JobExecutorService>? logger,
         IEventPublisher? eventPublisher)
+        : this(jobRepository, executionRepository, concurrencyManager, logger, eventPublisher, null, null)
+    {
+    }
+
+    /// <summary>
+    /// Creates an executor service that creates registered handlers from the container.
+    /// </summary>
+    /// <param name="jobRepository">Job persistence used to load and update jobs.</param>
+    /// <param name="executionRepository">Execution persistence used to record each attempt.</param>
+    /// <param name="concurrencyManager">Enforces global and per-job concurrency limits.</param>
+    /// <param name="logger">Logger for execution diagnostics; <see cref="NullLogger{T}"/> is used when null.</param>
+    /// <param name="eventPublisher">Receives execution lifecycle events; events are skipped when null.</param>
+    /// <param name="serviceProvider">
+    /// Provider used to open a scope for each handler execution, so registered handlers get constructor injection.
+    /// Required when <paramref name="handlerRegistry"/> is supplied; otherwise handlers are created without the container.
+    /// </param>
+    /// <param name="handlerRegistry">
+    /// The handler allowlist. When <see langword="null"/>, every handler type is resolved by reflection and a warning is logged on each run.
+    /// </param>
+    /// <exception cref="ArgumentNullException">A required dependency is null, or <paramref name="serviceProvider"/> is null while <paramref name="handlerRegistry"/> is set.</exception>
+    public JobExecutorService(
+        IJobRepository jobRepository,
+        IExecutionRepository executionRepository,
+        ConcurrencyManager concurrencyManager,
+        ILogger<JobExecutorService>? logger,
+        IEventPublisher? eventPublisher,
+        IServiceProvider? serviceProvider = null,
+        JobHandlerRegistry? handlerRegistry = null)
     {
         _jobRepository = jobRepository ?? throw new ArgumentNullException(nameof(jobRepository));
         _executionRepository = executionRepository ?? throw new ArgumentNullException(nameof(executionRepository));
         _concurrencyManager = concurrencyManager ?? throw new ArgumentNullException(nameof(concurrencyManager));
         _eventPublisher = eventPublisher;
         _logger = logger ?? NullLogger<JobExecutorService>.Instance;
+        _serviceProvider = serviceProvider;
+        _handlerRegistry = handlerRegistry;
+
+        if (handlerRegistry is not null)
+            _ = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
     }
 
     /// <summary>
@@ -372,37 +408,77 @@ public class JobExecutorService
 
     /// <summary>
     /// Resolves <see cref="Job.HandlerType"/> to a type implementing <see cref="IJobHandler"/>
-    /// instantiates it and executes it. Override to plug in a container-based handler factory.
+    /// instantiates it and executes it. Override to plug in a custom handler factory.
     /// </summary>
     /// <exception cref="ExecutionException">
-    /// The handler type is missing, cannot be resolved, does not implement <see cref="IJobHandler"/>
-    /// or cannot be instantiated.
+    /// The handler type is missing, cannot be resolved, is not registered while unregistered types are disallowed,
+    /// does not implement <see cref="IJobHandler"/> or cannot be instantiated.
     /// </exception>
     protected virtual async Task<string> ExecuteJobHandlerAsync(Job job, JobExecution execution, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(job);
         ArgumentNullException.ThrowIfNull(execution);
 
-        var handler = CreateHandler(job, execution);
+        // One scope per execution: scoped dependencies of the handler (e.g. a DbContext) are disposed when it finishes.
+        using var scope = _serviceProvider?.CreateScope();
+        var handler = CreateHandler(job, execution, scope?.ServiceProvider);
         var output = await handler.ExecuteAsync(job, cancellationToken).ConfigureAwait(false);
 
         return output ?? string.Empty;
     }
 
     /// <summary>
-    /// Resolves and instantiates the <see cref="IJobHandler"/> named by <see cref="Job.HandlerType"/>.
-    /// The name may be an assembly-qualified name or a plain full name, in which case every loaded
-    /// assembly is searched. A handler may declare a parameterless constructor or a constructor
-    /// taking the raw <see cref="Job.HandlerParameters"/> string.
+    /// Instantiates the <see cref="IJobHandler"/> named by <see cref="Job.HandlerType"/>. A registered name is created from
+    /// <paramref name="handlerServices"/>. Any other name is resolved by reflection, but only when the registry allows it.
     /// </summary>
-    private IJobHandler CreateHandler(Job job, JobExecution execution)
+    private IJobHandler CreateHandler(Job job, JobExecution execution, IServiceProvider? handlerServices)
     {
         if (string.IsNullOrWhiteSpace(job.HandlerType))
             throw new ExecutionException("Job has no handler type configured", execution.Id, job.Id);
 
+        var registeredType = _handlerRegistry?.Resolve(job.HandlerType);
+        if (registeredType is not null)
+            return CreateRegisteredHandler(registeredType, job, execution, handlerServices!);
+
+        if (_handlerRegistry is { AllowUnregisteredHandlerTypes: false })
+            throw new ExecutionException("Handler type is not registered with AddJobHandler", execution.Id, job.Id);
+
         var handlerType = ResolveHandlerType(job.HandlerType)
             ?? throw new ExecutionException($"Handler type '{job.HandlerType}' could not be resolved", execution.Id, job.Id);
 
+        _logger.LogWarning("Job {JobId} runs an unregistered handler type created by reflection without constructor injection; register it with AddJobHandler", job.Id);
+
+        return CreateReflectedHandler(handlerType, job, execution);
+    }
+
+    /// <summary>
+    /// Creates a registered handler through <see cref="ActivatorUtilities"/>, so its constructor parameters come from the
+    /// container. <see cref="Job.HandlerParameters"/> is passed only when a constructor declares a <see cref="string"/> parameter,
+    /// because <see cref="ActivatorUtilities"/> rejects arguments that no constructor parameter can take.
+    /// </summary>
+    private static IJobHandler CreateRegisteredHandler(Type handlerType, Job job, JobExecution execution, IServiceProvider handlerServices)
+    {
+        try
+        {
+            var takesParameters = Array.Exists(handlerType.GetConstructors(), constructor =>
+                Array.Exists(constructor.GetParameters(), parameter => parameter.ParameterType == typeof(string)));
+            var arguments = takesParameters ? new object[] { job.HandlerParameters ?? string.Empty } : Array.Empty<object>();
+
+            return ActivatorUtilities.CreateInstance(handlerServices, handlerType, arguments) as IJobHandler
+                ?? throw new ExecutionException($"Handler type '{job.HandlerType}' could not be instantiated", execution.Id, job.Id);
+        }
+        catch (Exception ex) when (ex is not ExecutionException)
+        {
+            throw new ExecutionException($"Handler type '{job.HandlerType}' could not be instantiated", execution.Id, job.Id, ex);
+        }
+    }
+
+    /// <summary>
+    /// Creates an unregistered handler without the container: it takes a constructor with the raw
+    /// <see cref="Job.HandlerParameters"/> string, or a parameterless constructor.
+    /// </summary>
+    private static IJobHandler CreateReflectedHandler(Type handlerType, Job job, JobExecution execution)
+    {
         if (!typeof(IJobHandler).IsAssignableFrom(handlerType) || handlerType.IsAbstract || handlerType.IsInterface)
             throw new ExecutionException($"Handler type '{job.HandlerType}' does not implement {nameof(IJobHandler)}", execution.Id, job.Id);
 

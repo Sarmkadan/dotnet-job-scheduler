@@ -33,6 +33,7 @@ public sealed class JobSchedulerService
     private readonly RetryService _retryService;
     private readonly ConcurrencyManager _concurrencyManager;
     private readonly ILogger<JobSchedulerService> _logger;
+    private readonly JobHandlerRegistry? _handlerRegistry;
 
     /// <summary>Default limit for execution history records</summary>
     private const int DefaultExecutionHistoryLimit = 20;
@@ -67,6 +68,24 @@ public sealed class JobSchedulerService
         RetryService retryService,
         ConcurrencyManager concurrencyManager,
         ILogger<JobSchedulerService>? logger = null)
+        : this(jobRepository, executionRepository, executorService, cronService, retryService, concurrencyManager, logger, null)
+    {
+    }
+
+    /// <summary>
+    /// Creates the scheduler service, validating new jobs' handler types against <paramref name="handlerRegistry"/>
+    /// when unregistered handler types are disallowed.
+    /// </summary>
+    /// <exception cref="ArgumentNullException">Thrown when a required dependency is null.</exception>
+    public JobSchedulerService(
+        IJobRepository jobRepository,
+        IExecutionRepository executionRepository,
+        JobExecutorService executorService,
+        CronExpressionService cronService,
+        RetryService retryService,
+        ConcurrencyManager concurrencyManager,
+        ILogger<JobSchedulerService>? logger,
+        JobHandlerRegistry? handlerRegistry)
     {
         ArgumentNullException.ThrowIfNull(jobRepository);
         ArgumentNullException.ThrowIfNull(executionRepository);
@@ -82,6 +101,7 @@ public sealed class JobSchedulerService
         _retryService = retryService;
         _concurrencyManager = concurrencyManager;
         _logger = logger ?? NullLogger<JobSchedulerService>.Instance;
+        _handlerRegistry = handlerRegistry;
     }
 
     /// <summary>
@@ -95,6 +115,10 @@ public sealed class JobSchedulerService
 
         // Validate the job configuration (includes the retry policy)
         job.EnsureValid();
+
+        // With unregistered handler types disallowed, reject the job now rather than failing every run.
+        if (_handlerRegistry is { AllowUnregisteredHandlerTypes: false } && _handlerRegistry.Resolve(job.HandlerType) is null)
+            throw new JobValidationException("HandlerType is not registered with AddJobHandler", nameof(job.HandlerType));
 
         // Parse the cron expression now so a bad schedule is rejected at registration,
         // not on the first tick. ParseCronExpression throws a CronExpressionException that

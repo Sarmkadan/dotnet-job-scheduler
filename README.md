@@ -12,7 +12,32 @@ Key types:
 - `ExecutionTracker` - per-job snapshot of the last run and success/failure counts.
 - `IJobHandler` - the interface your job code implements.
 
-Job code is an `IJobHandler`. The scheduler creates handlers with `Activator.CreateInstance`, or with a constructor that takes a `string` (the job's `HandlerParameters`), so handlers do not get constructor injection. `Job.HandlerType` is the handler's full name, or its assembly-qualified name.
+Job code is an `IJobHandler`. Register each handler with `AddJobHandler<THandler>(name)`, and the scheduler creates it from the DI container, so its constructor can take injected services. The job's `HandlerParameters` string is passed to a `string` constructor parameter when the handler has one. `Job.HandlerType` is the registered name (the full type name when none is given), and the assembly-qualified name is also accepted. See [Registering job handlers](#registering-job-handlers).
+
+### Registering job handlers
+
+```csharp
+services.AddJobScheduler(options => options.ConnectionString = "Data Source=scheduler.db");
+services.AddSingleton<IReportStore, SqlReportStore>();
+services.AddJobHandler<NightlyReportJob>("nightly-report");
+
+// The job's HandlerType is "nightly-report"; HandlerParameters arrives as reportName.
+public sealed class NightlyReportJob(IReportStore reports, string reportName) : IJobHandler
+{
+    public async Task<string> ExecuteAsync(Job job, CancellationToken cancellationToken)
+    {
+        await reports.GenerateAsync(reportName, cancellationToken);
+        return $"Generated {reportName}";
+    }
+}
+```
+
+- Each execution creates the handler in its own DI scope, which is disposed when the execution finishes. The scheduler does not dispose the handler instance itself.
+- `JobSchedulerOptions.AllowUnregisteredHandlerTypes` (default `true`) controls handler types that were not registered. While it is `true`, such a type is created by reflection, without constructor injection, and each run logs a warning. Set it to `false` in production: `CreateJobAsync` then rejects an unregistered `HandlerType`, and execution refuses to run one.
+
+```csharp
+services.AddJobScheduler(options => options.AllowUnregisteredHandlerTypes = false);
+```
 
 ### 1. Minimal console app
 
