@@ -49,6 +49,31 @@ public sealed class CsvExportFormatter
     private const int PercentMultiplier = 100;
 
     /// <summary>
+    /// Field separator used in every CSV row.
+    /// </summary>
+    private const string Delimiter = ",";
+
+    /// <summary>
+    /// Line terminator used when splitting CSV input into rows.
+    /// </summary>
+    private const char LineBreak = '\n';
+
+    /// <summary>
+    /// Header row written by <see cref="ExportJobsToCsv"/>.
+    /// </summary>
+    private const string JobsHeader = "ID,Name,Description,CronExpression,Priority,Status,Active,HandlerType,MaxRetries,ExecutionTimeout,NextExecution,LastExecution,TotalExecutions,SuccessRate";
+
+    /// <summary>
+    /// Header row written by <see cref="ExportExecutionsToCsv"/>.
+    /// </summary>
+    private const string ExecutionsHeader = "ID,JobID,Status,StartedAt,CompletedAt,ExecutionTime(ms),ErrorMessage,RetryAttempt,Output";
+
+    /// <summary>
+    /// Header row written by <see cref="ExportStatisticsToCsv"/>.
+    /// </summary>
+    private const string StatisticsHeader = "JobID,TotalExecutions,SuccessfulExecutions,SuccessRate,AverageExecutionTime(ms)";
+
+    /// <summary>
     /// Exports jobs to CSV format.
     /// </summary>
     /// <param name="jobs">The collection of jobs to export.</param>
@@ -60,10 +85,7 @@ public sealed class CsvExportFormatter
         var sb = new StringBuilder();
 
         // Header row
-        var headers = new[] { "ID", "Name", "Description", "CronExpression", "Priority", "Status",
-                            "Active", "HandlerType", "MaxRetries", "ExecutionTimeout",
-                            "NextExecution", "LastExecution", "TotalExecutions", "SuccessRate" };
-        sb.AppendLine(string.Join(",", headers.Select(h => ParseUtility.EscapeCsvField(h))));
+        sb.AppendLine(JobsHeader);
 
         // Data rows
         foreach (var job in jobs)
@@ -86,7 +108,7 @@ public sealed class CsvExportFormatter
                 ParseUtility.EscapeCsvField(job.GetSuccessRate().ToString("F2", CultureInfo.InvariantCulture))
             };
 
-            sb.AppendLine(string.Join(",", row));
+            sb.AppendLine(string.Join(Delimiter, row));
         }
 
         return sb.ToString();
@@ -104,9 +126,7 @@ public sealed class CsvExportFormatter
         var sb = new StringBuilder();
 
         // Header row
-        var headers = new[] { "ID", "JobID", "Status", "StartedAt", "CompletedAt",
-                            "ExecutionTime(ms)", "ErrorMessage", "RetryAttempt", "Output" };
-        sb.AppendLine(string.Join(",", headers.Select(h => ParseUtility.EscapeCsvField(h))));
+        sb.AppendLine(ExecutionsHeader);
 
         // Data rows
         foreach (var execution in executions)
@@ -124,7 +144,7 @@ public sealed class CsvExportFormatter
                 ParseUtility.EscapeCsvField(execution.ExecutionOutput ?? string.Empty)
             };
 
-            sb.AppendLine(string.Join(",", row));
+            sb.AppendLine(string.Join(Delimiter, row));
         }
 
         return sb.ToString();
@@ -143,7 +163,7 @@ public sealed class CsvExportFormatter
         var sb = new StringBuilder();
 
         // Header row
-        sb.AppendLine("JobID,TotalExecutions,SuccessfulExecutions,SuccessRate,AverageExecutionTime(ms)");
+        sb.AppendLine(StatisticsHeader);
 
         // Data rows
         foreach (var kvp in stats)
@@ -160,7 +180,7 @@ public sealed class CsvExportFormatter
                 ParseUtility.EscapeCsvField(avgTime.ToString())
             };
 
-            sb.AppendLine(string.Join(",", row));
+            sb.AppendLine(string.Join(Delimiter, row));
         }
 
         return sb.ToString();
@@ -181,7 +201,7 @@ public sealed class CsvExportFormatter
         {
             throw new ArgumentException("Value cannot be null or empty.", nameof(csv));
         }
-        var lines = csv.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        var lines = csv.Split(LineBreak, StringSplitOptions.RemoveEmptyEntries);
         if (lines.Length < 2)
             return new();
 
