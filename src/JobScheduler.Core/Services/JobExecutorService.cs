@@ -502,20 +502,32 @@ public class JobExecutorService
     /// Resolves a type name against the assembly-qualified name first, then against the
     /// full names of the types in every assembly loaded into the current domain.
     /// </summary>
-    private static Type? ResolveHandlerType(string handlerType)
+    /// <returns>The matching type, or <see langword="null"/> when no loaded type has that name or the name is malformed.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="handlerType"/> is <see langword="null"/>.</exception>
+    internal static Type? ResolveHandlerType(string handlerType)
     {
-        var direct = Type.GetType(handlerType, throwOnError: false, ignoreCase: false);
-        if (direct is not null)
-            return direct;
+        ArgumentNullException.ThrowIfNull(handlerType);
 
-        // The name may carry an assembly part that is not loadable here; match on the type name alone.
-        var typeName = handlerType.Split(',', 2)[0].Trim();
-
-        foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+        try
         {
-            var candidate = assembly.GetType(typeName, throwOnError: false, ignoreCase: false);
-            if (candidate is not null)
-                return candidate;
+            var direct = Type.GetType(handlerType, throwOnError: false, ignoreCase: false);
+            if (direct is not null)
+                return direct;
+
+            // The name may carry an assembly part that is not loadable here; match on the type name alone.
+            var typeName = handlerType.Split(',', 2)[0].Trim();
+
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                var candidate = assembly.GetType(typeName, throwOnError: false, ignoreCase: false);
+                if (candidate is not null)
+                    return candidate;
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or TypeLoadException or FileLoadException or BadImageFormatException)
+        {
+            // A malformed or unloadable name is treated as unresolvable; callers report it as their own typed error.
+            return null;
         }
 
         return null;

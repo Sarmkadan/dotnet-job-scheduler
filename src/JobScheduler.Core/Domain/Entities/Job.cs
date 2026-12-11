@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using JobScheduler.Core.Constants;
+using JobScheduler.Core.Domain.Models;
 using JobScheduler.Core.Exceptions;
 
 namespace JobScheduler.Core.Domain.Entities;
@@ -208,6 +209,11 @@ public class Job
         if (string.IsNullOrWhiteSpace(HandlerType))
         {
             throw new JobValidationException("HandlerType cannot be empty or whitespace", nameof(HandlerType));
+        }
+
+        if (HandlerParameters is { Length: > CreateJobRequest.MaxHandlerParametersLength })
+        {
+            throw new JobValidationException($"HandlerParameters must be at most {CreateJobRequest.MaxHandlerParametersLength} characters.", nameof(HandlerParameters));
         }
 
         if (ExecutionTimeoutSeconds <= 0)

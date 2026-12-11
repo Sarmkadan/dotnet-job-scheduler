@@ -116,9 +116,8 @@ public sealed class JobSchedulerService
         // Validate the job configuration (includes the retry policy)
         job.EnsureValid();
 
-        // With unregistered handler types disallowed, reject the job now rather than failing every run.
-        if (_handlerRegistry is { AllowUnregisteredHandlerTypes: false } && _handlerRegistry.Resolve(job.HandlerType) is null)
-            throw new JobValidationException("HandlerType is not registered with AddJobHandler", nameof(job.HandlerType));
+        // Reject an unknown handler now rather than failing every run.
+        ValidateHandlerType(job.HandlerType);
 
         // Parse the cron expression now so a bad schedule is rejected at registration,
         // not on the first tick. ParseCronExpression throws a CronExpressionException that
@@ -579,6 +578,7 @@ public sealed class JobSchedulerService
 
         // Validate the updated job configuration
         job.EnsureValid();
+        ValidateHandlerType(job.HandlerType);
 
         job.NextExecutionAt = string.IsNullOrWhiteSpace(job.TimeZoneId)
             ? _cronService.GetNextExecutionTime(job.CronExpression)
@@ -592,6 +592,27 @@ public sealed class JobSchedulerService
         SchedulerLog.JobUpdated(_logger, jobId);
 
         return job;
+    }
+
+    /// <summary>
+    /// Checks a job's handler name before the job is stored. A registered name always passes. Other names are rejected
+    /// when unregistered handlers are disallowed, and otherwise must resolve to a concrete <see cref="IJobHandler"/> type.
+    /// </summary>
+    /// <param name="handlerType">The job's <c>HandlerType</c> value.</param>
+    /// <exception cref="JobValidationException">
+    /// The name is not registered while unregistered handlers are disallowed, or it does not name a concrete <see cref="IJobHandler"/> type.
+    /// </exception>
+    private void ValidateHandlerType(string handlerType)
+    {
+        if (_handlerRegistry is null || _handlerRegistry.Resolve(handlerType) is not null)
+            return;
+
+        if (!_handlerRegistry.AllowUnregisteredHandlerTypes)
+            throw new JobValidationException("HandlerType is not registered with AddJobHandler", nameof(Job.HandlerType));
+
+        var resolved = JobExecutorService.ResolveHandlerType(handlerType);
+        if (resolved is null || resolved.IsAbstract || resolved.IsInterface || !typeof(IJobHandler).IsAssignableFrom(resolved))
+            throw new JobValidationException("HandlerType does not name a concrete IJobHandler type", nameof(Job.HandlerType));
     }
 
     /// <summary>
