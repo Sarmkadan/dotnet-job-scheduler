@@ -7,6 +7,7 @@
 
 using System.Diagnostics;
 using JobScheduler.Core.Data;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace JobScheduler.Core.Services;
@@ -104,6 +105,134 @@ public static class DistributedJobLockServiceExtensions
         finally
         {
             await service.ReleaseLockAsync(jobId, holderInstanceId, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// Executes a cancellable action while holding a distributed lock. A background heartbeat renews the lock
+    /// every <paramref name="lockDuration"/> divided by three, so work that runs longer than one lease keeps ownership.
+    /// </summary>
+    /// <param name="service">The distributed lock service used to acquire the lock.</param>
+    /// <param name="jobId">The job identifier.</param>
+    /// <param name="holderInstanceId">The instance identifier holding the lock.</param>
+    /// <param name="lockDuration">The lease length. Each heartbeat extends the lease by this amount. Must be positive.</param>
+    /// <param name="renewalScopeFactory">
+    /// Creates a scope for each renewal and for the final release, so the heartbeat never shares a DbContext with
+    /// <paramref name="service"/> or with <paramref name="action"/>.
+    /// </param>
+    /// <param name="action">
+    /// The work to execute. Its token is cancelled when the lock is lost (a renewal finds another holder or fails)
+    /// or when <paramref name="cancellationToken"/> is cancelled.
+    /// </param>
+    /// <param name="logger">Optional logger for lost-lock and renewal-failure events.</param>
+    /// <param name="cancellationToken">Cancellation token for lock acquisition, release and the action.</param>
+    /// <returns>
+    /// True if the action completed; false if the lock could not be acquired (the action is not run).
+    /// If the lock was lost, the action's token is cancelled and the action typically throws
+    /// <see cref="OperationCanceledException"/>. The lock is released before this method returns or throws.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="service"/>, <paramref name="holderInstanceId"/>, <paramref name="renewalScopeFactory"/> or <paramref name="action"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="lockDuration"/> is not positive.</exception>
+    public static async Task<bool> ExecuteWithLockAsync(
+        this DistributedJobLockService service,
+        Guid jobId,
+        string holderInstanceId,
+        TimeSpan lockDuration,
+        IServiceScopeFactory renewalScopeFactory,
+        Func<CancellationToken, Task> action,
+        ILogger? logger = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(service);
+        ArgumentNullException.ThrowIfNull(renewalScopeFactory);
+        ArgumentNullException.ThrowIfNull(action);
+        ArgumentNullException.ThrowIfNull(holderInstanceId);
+
+        var acquired = await service.TryAcquireLockAsync(jobId, holderInstanceId, lockDuration, cancellationToken);
+
+        if (!acquired)
+            return false;
+
+        using var workCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var heartbeatStop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var heartbeat = RunLockHeartbeatAsync(
+            renewalScopeFactory, jobId, holderInstanceId, lockDuration, workCts, logger, heartbeatStop.Token);
+
+        try
+        {
+            await action(workCts.Token);
+            return true;
+        }
+        finally
+        {
+            heartbeatStop.Cancel();
+            await heartbeat;
+
+            // WHY: release through a fresh scope. If the lock was taken over, the acquiring context still tracks
+            // the old row version and would fail the concurrency check instead of leaving the new holder alone.
+            await using var releaseScope = renewalScopeFactory.CreateAsyncScope();
+            await releaseScope.ServiceProvider.GetRequiredService<IDistributedJobLockService>()
+                .ReleaseLockAsync(jobId, holderInstanceId, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// Renews the lock every third of <paramref name="lockDuration"/> until <paramref name="stopToken"/> is cancelled.
+    /// Cancels <paramref name="workCts"/> if a renewal reports the lock is no longer held, or if a renewal throws,
+    /// because ownership can no longer be confirmed. Never throws, so the heartbeat task can always be awaited.
+    /// </summary>
+    /// <param name="renewalScopeFactory">Creates a scope per renewal.</param>
+    /// <param name="jobId">The job identifier.</param>
+    /// <param name="holderInstanceId">The instance identifier holding the lock.</param>
+    /// <param name="lockDuration">The lease length used for each renewal.</param>
+    /// <param name="workCts">The source whose token is passed to the work.</param>
+    /// <param name="logger">Optional logger.</param>
+    /// <param name="stopToken">Cancelled when the work has finished.</param>
+    /// <returns>A task that completes when the heartbeat stops.</returns>
+    private static async Task RunLockHeartbeatAsync(
+        IServiceScopeFactory renewalScopeFactory,
+        Guid jobId,
+        string holderInstanceId,
+        TimeSpan lockDuration,
+        CancellationTokenSource workCts,
+        ILogger? logger,
+        CancellationToken stopToken)
+    {
+        var interval = TimeSpan.FromTicks(Math.Max(1, lockDuration.Ticks / 3));
+        using var timer = new PeriodicTimer(interval);
+
+        try
+        {
+            while (await timer.WaitForNextTickAsync(stopToken))
+            {
+                bool renewed;
+
+                await using (var scope = renewalScopeFactory.CreateAsyncScope())
+                {
+                    renewed = await scope.ServiceProvider.GetRequiredService<IDistributedJobLockService>()
+                        .RenewLockAsync(jobId, holderInstanceId, lockDuration, stopToken);
+                }
+
+                if (!renewed)
+                {
+                    logger?.LogWarning(
+                        "Distributed lock for job {JobId} is no longer held by '{InstanceId}'; cancelling work",
+                        jobId, holderInstanceId);
+                    workCts.Cancel();
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
+        {
+            // Work finished or the caller cancelled; there is nothing left to renew.
+        }
+        catch (Exception ex)
+        {
+            logger?.LogError(ex,
+                "Distributed lock renewal failed for job {JobId} by instance '{InstanceId}'; cancelling work",
+                jobId, holderInstanceId);
+            workCts.Cancel();
         }
     }
 
